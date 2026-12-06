@@ -1,12 +1,12 @@
 # Python Debug Agent
 
 [![debug-agent-py](https://img.shields.io/pypi/v/debug-agent-py.svg)](https://pypi.org/project/debug-agent-py/)
-![Tools](https://img.shields.io/badge/tools-113-blue)
+![Tools](https://img.shields.io/badge/tools-112-blue)
 ![Inspectors](https://img.shields.io/badge/inspectors-38-green)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
 ![PyPI](https://img.shields.io/badge/PyPI-debug--agent--py-3776AB)
 
-An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, and more — **113 diagnostic tools across 38 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, and more — **112 diagnostic tools across 38 inspectors**.
 
 ## Version Support
 
@@ -87,70 +87,72 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **113 diagnostic tools** across **38 inspectors**
+- **112 diagnostic tools** across **38 inspectors** (109 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Works with Flask, FastAPI, and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (113)
+## Inspectors & Tools (112)
 
 ### Memory Inspector
 | Tool | Description |
 |------|-------------|
 | `get_tracemalloc_stats` | Python tracemalloc top allocations by file/line |
 | `get_object_counts` | Count objects by type via gc |
-| `get_gc_stats` | gc.get_stats() generation details |
 | `get_ref_cycles` | Count reference cycles detected by gc |
-| `trigger_gc` | Force garbage collection |
 
 ### Threads Inspector
 | Tool | Description |
 |------|-------------|
 | `get_thread_info` | List all threads with name, daemon, alive status |
 | `get_thread_count` | Active thread count |
-| `get_thread_summary` | Thread state distribution |
-| `get_thread_stacks` | Current frame/stack for all threads |
+| `get_thread_traceback` | Get the Python traceback (stack frames) for a specific thread by name or ID |
 
 ### Database Inspector
 | Tool | Description |
 |------|-------------|
 | `get_sqlalchemy_engines` | Find SQLAlchemy engines and pool status |
 | `get_db_connections` | Inspect database connection pools |
-| `get_db_pool_config` | Pool configuration: size, timeout, recycle settings |
 
 ### Modules Inspector
 | Tool | Description |
 |------|-------------|
 | `get_loaded_modules` | List loaded Python modules (sys.modules) with versions |
-| `get_module_count` | Total loaded module count |
-| `get_installed_packages` | List installed packages from pip |
+| `get_import_stats` | Get module import statistics: total count, largest modules by file size |
+| `get_module_detail` | Get detailed information about a specific loaded module |
 
 ### Async Tasks Inspector
 | Tool | Description |
 |------|-------------|
 | `get_async_tasks` | List pending asyncio tasks |
 | `get_event_loop_info` | Event loop details: type, running state |
-| `get_pending_callbacks` | List scheduled callbacks on the event loop |
 
 ### Runtime Inspector
 | Tool | Description |
 |------|-------------|
-| `get_memory_info` | Process memory info (RSS, VMS, shared) |
-| `get_cpu_usage` | CPU usage percentage |
-| `get_python_info` | Python version, implementation, executable path |
-| `get_open_fds` | Open file descriptor count and limits |
+| `get_gc_stats` | gc.get_stats() generation details |
+| `get_memory_summary` | Get process memory usage: RSS, VMS, and Python heap info |
+| `trigger_gc` | Force garbage collection *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
+| `get_thread_summary` | Thread state distribution |
+| `get_thread_dump` | Get stack traces for all threads |
+| `get_runtime_info` | Get Python runtime info: version, platform, uptime |
+| `get_memory_allocations` | Get top memory allocations using tracemalloc (if enabled) |
+| `get_tracemalloc_status` | Check if tracemalloc is enabled and its configuration |
 
 ### System Inspector
 | Tool | Description |
 |------|-------------|
 | `get_system_info` | Hostname, platform, CPU cores, disk |
-| `get_environment_variables` | Environment variables (masked secrets) |
 | `get_disk_usage` | Disk usage for the working directory |
+| `get_process_info` | Get process info: PID, CPU usage, memory limits, container detection |
+| `get_python_path` | Get Python module search paths |
 
 ### Framework Inspector
 | Tool | Description |
 |------|-------------|
 | `get_routes` | List all registered web routes/endpoints |
 | `get_middleware` | List registered middleware |
+| `get_installed_packages` | List installed packages from pip |
+| `get_environment_variables` | Environment variables (masked secrets) |
 
 ### HTTP Tracker Inspector
 | Tool | Description |
@@ -164,9 +166,9 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 | Tool | Description |
 |------|-------------|
 | `get_redis_info` | Redis server info: memory, clients, persistence |
-| `get_redis_keys` | Scan Redis keyspace with pattern matching |
 | `get_redis_config` | Redis runtime configuration (CONFIG GET) |
-| `get_redis_slowlog` | Redis slow query log entries |
+| `get_redis_pool_stats` | Get redis-py ConnectionPool stats (created, in-use, available, max) for each registered client |
+| `get_redis_latency` | Measure Redis PING latency over 10 samples (min/avg/max in ms) for each registered client |
 
 ### Django Inspector
 | Tool | Description |
@@ -174,7 +176,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 | `get_django_models` | List Django models with app label, table name, field count |
 | `get_django_urls` | List all URL patterns with view names and namespaces |
 | `get_django_settings` | Key Django settings (DBs, INSTALLED_APPS, MIDDLEWARE) |
-| `get_django_migrations` | Migration status per app: applied vs pending |
+| `get_django_cache` | Inspect Django cache backends: backend type, location, and key info |
 
 ### Celery Inspector
 | Tool | Description |
@@ -186,27 +188,21 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 ### Flask Extensions Inspector
 | Tool | Description |
 |------|-------------|
-| `get_flask_extensions` | List registered Flask extensions and their bindings |
 | `get_flask_blueprints` | List Flask blueprints with URL prefixes and routes |
 | `get_flask_config` | Flask configuration object values (secrets masked) |
+| `get_flask_template_filters` | List registered Jinja2 template filters on the Flask app |
 
 ### Jinja2 Inspector
 | Tool | Description |
 |------|-------------|
 | `get_jinja_templates` | List loaded Jinja2 templates with loader paths |
-| `get_jinja_filters` | List registered Jinja2 filters, tests, and globals |
+| `get_jinja_env` | Get Jinja2 environment info: loaded templates, filters, tests, and globals |
 
 ### Signals Inspector
 | Tool | Description |
 |------|-------------|
 | `get_signal_handlers` | List Python signal handlers registered via signal module |
-| `get_django_signals` | List Django signal receivers connected to senders |
-
-### WSGI/ASGI Inspector
-| Tool | Description |
-|------|-------------|
-| `get_wsgi_info` | WSGI server details (Gunicorn/uWSGI workers, config) |
-| `get_asgi_apps` | List ASGI application scope and middleware chain |
+| `get_recursion_info` | Get the Python recursion limit and the current recursion depth |
 
 ### Logging Inspector
 | Tool | Description |
@@ -214,14 +210,14 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 | `get_logging_tree` | Python logging module logger hierarchy and levels |
 | `get_recent_logs` | Recent log entries from the built-in ring buffer |
 | `get_logging_config` | Current logging configuration (handlers, formatters, levels) |
-| `set_log_level` | Dynamically set the log level for a named logger |
+| `set_log_level` | Dynamically set the log level for a named logger *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 
 ### Cache Inspector
 | Tool | Description |
 |------|-------------|
 | `get_cache_info` | Stats for registered caches (hit rate, miss count, key count) |
 | `get_cache_keys` | List keys from a registered cache with optional prefix filter |
-| `clear_cache` | Clear all entries from a registered cache |
+| `clear_cache` | Clear all entries from a registered cache *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 
 ### Outbound HTTP Inspector
 | Tool | Description |
@@ -252,80 +248,114 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 |------|-------------|
 | `get_warnings` | List captured Python warnings with category, message, and location |
 
-### Deadlock & Lock Contention Inspector (v0.6.0)
+### Deadlock & Lock Contention Inspector
 | Tool | Description |
 |------|-------------|
 | `get_lock_contention` | Threading lock contention stats (wait time, hold time, acquisition count) |
 | `detect_deadlock` | Analyze all threads for deadlock patterns (circular wait detection) |
-| `get_mutex_stats` | Per-lock statistics: total acquisitions, contentions, average wait time |
+| `get_thread_locks` | List all registered locks with state (locked/unlocked, owner, wait count) |
 
-### Database Migration Inspector (v0.6.0)
+### Database Migration Inspector
 | Tool | Description |
 |------|-------------|
 | `get_migration_status` | Current schema version, applied count, last migration applied |
 | `get_pending_migrations` | Migrations not yet applied (version, description, dependencies) |
 | `get_migration_history` | Applied migration history (version, applied_at, duration_ms) |
 
-### Configuration Inspector (v0.6.0)
+### Configuration Inspector
 | Tool | Description |
 |------|-------------|
 | `get_config_snapshot` | All registered config values (sensitive keys masked) |
-| `get_env_vars_masked` | Process environment variables with secret values redacted |
 | `get_config_sources` | Config source hierarchy (env, file, defaults) with effective values |
+| `get_env_vars` | Dump os.environ with optional prefix filter; sensitive values are masked |
 
-### Feature Flags Inspector (v0.6.0)
+### Feature Flags Inspector
 | Tool | Description |
 |------|-------------|
 | `get_feature_flags` | List all registered feature flags with current state |
-| `evaluate_feature_flag` | Evaluate a specific flag for a given context/user |
+| `evaluate_flag` | Evaluate a feature flag for a specific user context |
 
-### Endpoint Testing Inspector (v0.6.0)
+### Endpoint Testing Inspector
 | Tool | Description |
 |------|-------------|
 | `test_endpoint` | Make an HTTP request to own app, return full response (status, headers, body) |
 | `batch_test_endpoints` | Test multiple endpoints in one call with aggregated results |
 | `get_endpoint_coverage` | Compare registered routes vs tested endpoints (coverage report) |
 
-### Connection Pool Inspector (v0.6.0)
+### Connection Pool Inspector
 | Tool | Description |
 |------|-------------|
 | `get_pool_details` | Detailed DB pool stats (pool size, checked-in, checked-out, overflow) |
 | `detect_pool_leaks` | Heuristic leak detection (growing pool, high wait ratio, saturation) |
 | `get_pool_wait_stats` | Connection acquire wait stats (avg, P95, max wait, timeout count) |
 
-### CPU Profiler Inspector (v0.7.0)
+### CPU Profiler Inspector
 | Tool | Description |
 |------|-------------|
 | `start_cpu_profile` | Start a CPU profiling session (cProfile/yappi) |
 | `stop_cpu_profile` | Stop CPU profiling and return collected profile data |
 | `get_top_functions` | Get top CPU-consuming functions from the current profile |
 
-### Memory Leak Detector Inspector (v0.7.0)
+### Memory Leak Detector Inspector
 | Tool | Description |
 |------|-------------|
 | `take_heap_snapshot` | Capture a heap snapshot for leak analysis (tracemalloc) |
 | `compare_heap_snapshots` | Compare two heap snapshots to identify object growth |
 | `get_leak_candidates` | Identify objects likely to be memory leaks |
 
-### Deployment/Build Info Inspector (v0.7.0)
+### Deployment/Build Info Inspector
 | Tool | Description |
 |------|-------------|
 | `get_build_info` | Build version, commit hash, and package metadata |
 | `get_deployment_info` | Deployment environment, container, and orchestration metadata |
 | `get_runtime_version` | Python interpreter version and implementation details |
 
-### Snapshot & Diff Inspector (v0.7.0)
+### Snapshot & Diff Inspector
 | Tool | Description |
 |------|-------------|
 | `take_snapshot` | Capture a runtime state snapshot |
 | `compare_snapshots` | Compare two snapshots to identify state changes |
 | `list_snapshots` | List all saved snapshots with timestamps |
 
-### Service Registry Inspector (v0.7.0)
+### Service Registry Inspector
 | Tool | Description |
 |------|-------------|
 | `get_registered_services` | List all registered application services |
 | `get_service_dependencies` | Map service-to-service dependency graph |
+
+### Error Tracking Inspector
+| Tool | Description |
+|------|-------------|
+| `get_recent_errors` | Get recent unhandled exceptions from the in-memory ring buffer (max 50) |
+| `get_error_stats` | Get error statistics: total, rate per minute, top error types |
+| `get_error_patterns` | Group similar errors by exception type and message pattern |
+
+### Health Inspector
+| Tool | Description |
+|------|-------------|
+| `get_health_status` | Run all registered health checks and return UP/DOWN/DEGRADED per component |
+| `get_health_detail` | Deep-dive into a specific health check component |
+
+### Scheduler Inspector
+| Tool | Description |
+|------|-------------|
+| `get_scheduled_jobs` | List scheduled jobs from APScheduler, Celery beat, or custom registrations |
+| `get_job_history` | Get execution history for a specific scheduled job |
+| `run_scheduled_job_now` | Manually trigger a registered scheduled job and record its result |
+
+### Security Inspector
+| Tool | Description |
+|------|-------------|
+| `get_auth_config` | List registered authentication configurations (scheme type, token expiry, secret present) |
+| `get_active_sessions` | List active user sessions from registered session backends |
+| `get_cors_config` | Show CORS configuration: allowed origins, methods, headers, credentials |
+
+### WebSocket Inspector
+| Tool | Description |
+|------|-------------|
+| `get_ws_connections` | List active WebSocket connections (Flask-SocketIO, FastAPI WS, Django Channels) |
+| `get_ws_stats` | Get WebSocket statistics: total connections, per-server counts, uptime |
+| `get_ws_rooms` | List Socket.IO rooms with member counts |
 
 ## Custom Tools
 
