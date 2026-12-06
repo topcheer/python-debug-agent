@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 import threading
 from collections import deque
+from datetime import datetime, timezone
 
 from debug_agent.tool_registry import debug_tool, ToolParam
 
@@ -12,6 +13,15 @@ from debug_agent.tool_registry import debug_tool, ToolParam
 # Global ring buffer for request tracking
 _buffer_lock = threading.Lock()
 _request_buffer: deque = deque(maxlen=500)
+
+# In-flight requests between begin_request() and its end() callback.
+_active_lock = threading.Lock()
+_active_by_id: dict[int, dict] = {}
+_active_seq = 0
+
+# Age beyond which an in-flight request counts as stuck (> 30 s).
+STUCK_REQUEST_MS = 30000.0
+TRACKING_HINT = "in-flight tracking needs handlers wrapped with debug_agent.inspectors.http_tracker.begin_request"
 
 
 def record_request(method: str, path: str, status: int, duration_ms: float, client: str = ""):
@@ -30,6 +40,104 @@ def record_request(method: str, path: str, status: int, duration_ms: float, clie
 def _get_all() -> list[dict]:
     with _buffer_lock:
         return list(_request_buffer)
+
+
+def begin_request(method: str, path: str, client: str = ""):
+    """Register an in-flight HTTP request and return the ``end(status)`` callback.
+
+    The end function removes the request from the in-flight table (what
+    ``get_active_requests`` reports) and records it with ``record_request`` using
+    its real duration; calling it more than once is a no-op. Thread-safe.
+    Wrap your handlers with it::
+
+        end = begin_request(request.method, request.path, request.remote_addr)
+        try:
+            ...  # handle the request
+        finally:
+            end(response.status_code)
+    """
+    global _active_seq
+    with _active_lock:
+        _active_seq += 1
+        req_id = _active_seq
+        started = time.time()
+        _active_by_id[req_id] = {"method": method, "path": path, "client": client, "started": started}
+    done = False
+
+    def end(status: int) -> None:
+        nonlocal done
+        with _active_lock:
+            if done:
+                return
+            done = True
+            _active_by_id.pop(req_id, None)
+            finished = time.time()
+        record_request(method, path, status, (finished - started) * 1000.0, client)
+
+    return end
+
+
+def _active_snapshot() -> list[dict]:
+    with _active_lock:
+        return list(_active_by_id.values())
+
+
+def _positive_number(value, default: float) -> float:
+    """A threshold is honoured only when it is a positive number; else the default."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return float(value) if value > 0 else default
+
+
+def _iso_utc(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat()
+
+
+@debug_tool(
+    "get_active_requests",
+    "HTTP requests in flight right now, oldest first, with age; only requests wrapped with "
+    "begin_request are tracked. Long-lived entries point at stuck handlers or slow downstream calls",
+    {
+        "limit": ToolParam("Max requests to return (default 20)", required=False),
+        "min_duration_ms": ToolParam("Only requests in flight for at least this long (ms)", required=False),
+    },
+)
+def get_active_requests(limit: int = 20, min_duration_ms: float = 0) -> dict:
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)) or limit <= 0:
+        limit = 20
+    min_ms = _positive_number(min_duration_ms, 0.0)
+    now = time.time()
+    active = _active_snapshot()
+    total = len(active)
+    oldest = 0.0
+    stuck = 0
+    entries: list[dict] = []
+    for req in active:
+        age_ms = (now - req["started"]) * 1000.0
+        oldest = max(oldest, age_ms)
+        if age_ms > STUCK_REQUEST_MS:
+            stuck += 1
+        if age_ms >= min_ms:
+            entries.append({
+                "method": req["method"],
+                "path": req["path"],
+                "client": req["client"],
+                "age_ms": round(age_ms, 2),
+                "started_at": _iso_utc(req["started"]),
+            })
+    # Oldest first (stable: ties keep start order).
+    entries.sort(key=lambda e: -e["age_ms"])
+    entries = entries[: int(limit)]
+    warnings: list[str] = []
+    if stuck > 0:
+        warnings.append(f"{stuck} request(s) in flight for more than 30 s")
+    return {
+        "total": total,
+        "oldest_age_ms": round(oldest, 2),
+        "requests": entries,
+        "tracking_hint": TRACKING_HINT,
+        "warnings": warnings,
+    }
 
 
 @debug_tool("get_recent_requests", "Get recent HTTP requests from the in-memory ring buffer")

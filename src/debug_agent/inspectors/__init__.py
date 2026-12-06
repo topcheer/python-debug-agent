@@ -29,6 +29,7 @@ from debug_agent.inspectors import (  # noqa: F401
     modules,
     pool_inspector,
     redis,
+    resource_limits,
     runtime,
     scheduler_inspector,
     security_inspector,

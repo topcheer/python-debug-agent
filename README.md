@@ -1,12 +1,12 @@
 # Python Debug Agent
 
 [![debug-agent-py](https://img.shields.io/pypi/v/debug-agent-py.svg)](https://pypi.org/project/debug-agent-py/)
-![Tools](https://img.shields.io/badge/tools-112-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-38-green)
+![Tools](https://img.shields.io/badge/tools-115-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-39-green)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
 ![PyPI](https://img.shields.io/badge/PyPI-debug--agent--py-3776AB)
 
-An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, and more — **112 diagnostic tools across 38 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, and more — **115 diagnostic tools across 39 inspectors**.
 
 ## Version Support
 
@@ -87,11 +87,11 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **112 diagnostic tools** across **38 inspectors** (109 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **115 diagnostic tools** across **39 inspectors** (112 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Works with Flask, FastAPI, and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (112)
+## Inspectors & Tools (115)
 
 ### Memory Inspector
 | Tool | Description |
@@ -146,6 +146,16 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 | `get_process_info` | Get process info: PID, CPU usage, memory limits, container detection |
 | `get_python_path` | Get Python module search paths |
 
+### Resource Limits Inspector
+Answers "is this process starved?" - the first thing to check for latency in Kubernetes.
+
+| Tool | Description |
+|------|-------------|
+| `get_resource_limits` | CPU/memory/pids limits of this process's cgroup (container quota), CPU throttling, OOM kills, pressure stall info and the open-files rlimit, with headroom warnings |
+| `get_tcp_connection_states` | TCP sockets of the host by state (ESTABLISHED, CLOSE_WAIT, TIME_WAIT, ...) and the busiest remote endpoints; CLOSE_WAIT growth signals a connection leak |
+
+`get_resource_limits` reads the Linux cgroup (v2 and v1) files directly; outside a container it reports `available: false` with a reason instead of guessing. The open-files rlimit comes from `resource.getrlimit(RLIMIT_NOFILE)` and is `null` on Windows. `get_tcp_connection_states` reads `/proc/net/tcp{,6}` on Linux and runs a fixed `netstat -an -p tcp` (2 s timeout) on macOS/Windows; if no source yields sockets it reports `available: false` rather than "0 connections".
+
 ### Framework Inspector
 | Tool | Description |
 |------|-------------|
@@ -158,9 +168,30 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 | Tool | Description |
 |------|-------------|
 | `get_recent_requests` | Recent HTTP requests ring buffer |
+| `get_active_requests` | HTTP requests in flight right now, oldest first, with age; only requests wrapped with `begin_request` are tracked. Long-lived entries point at stuck handlers or slow downstream calls |
 | `get_slow_requests` | Slowest requests by duration |
 | `get_error_requests` | Error requests (4xx/5xx) |
 | `get_request_stats` | P50/P95/P99 latency, error rate |
+
+The tracker only sees requests your app reports. Call `record_request(method, path, status, duration_ms, client)` yourself, or wrap handlers with `begin_request` (tracks the request while it runs, then records it with its real duration; calling `end` twice is a no-op, and it is thread-safe):
+
+```python
+from flask import g, request
+from debug_agent.inspectors.http_tracker import begin_request
+
+@app.before_request
+def _begin_tracking():
+    g.debug_agent_end = begin_request(request.method, request.path, request.remote_addr)
+
+@app.after_request
+def _end_tracking(response):
+    end = getattr(g, "debug_agent_end", None)
+    if end is not None:
+        end(response.status_code)  # removes it from the in-flight table, records the real duration
+    return response
+```
+
+`get_active_requests` reports every in-flight request (`total` is taken before filtering), filtered by `min_duration_ms`, oldest first, and warns when anything has been in flight for more than 30 s.
 
 ### Redis Inspector
 | Tool | Description |
