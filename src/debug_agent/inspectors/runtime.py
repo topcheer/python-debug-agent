@@ -51,7 +51,11 @@ def get_memory_summary() -> dict:
     return info
 
 
-@debug_tool("trigger_gc", "Trigger garbage collection and show before/after comparison")
+@debug_tool(
+    "trigger_gc",
+    "Trigger garbage collection and show before/after comparison",
+    mutating=True,
+)
 def trigger_gc() -> dict:
     before = len(gc.get_objects())
     collected = gc.collect()

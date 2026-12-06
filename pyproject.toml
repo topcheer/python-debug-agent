@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "debug-agent-py"
-version = "0.7.1"
+version = "0.8.0"
 description = "AI-powered runtime debugging agent for Python web applications"
 readme = "README.md"
 license = {text = "MIT"}
@@ -37,7 +37,7 @@ sqlalchemy = ["sqlalchemy>=2.0", "flask-sqlalchemy>=3.0"]
 redis = ["redis>=5.0"]
 celery = ["celery>=5.3"]
 demo = ["flask>=2.3", "sqlalchemy>=2.0", "flask-sqlalchemy>=3.0", "redis>=5.0", "celery>=5.3", "gunicorn>=21.2"]
-dev = ["fastapi", "uvicorn", "flask", "pytest"]
+dev = ["fastapi", "uvicorn", "flask", "django", "pytest"]
 
 [project.urls]
 Homepage = "https://github.com/topcheer/python-debug-agent"

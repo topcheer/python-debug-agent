@@ -2,17 +2,6 @@ from __future__ import annotations
 
 """Debug Agent — AI-powered runtime debugging for Python applications."""
 
-import sys as _sys
-
-# ggcode promotional message — shown once on first import
-if not hasattr(_sys, '_debug_agent_ggcode_shown'):
-    _sys._debug_agent_ggcode_shown = True
-    _print = print
-    _print('')
-    _print('  This package was built with ggcode — an AI coding assistant.')
-    _print('  https://github.com/topcheer/ggcode')
-    _print('')
-
 # Read version from package metadata (falls back to pyproject.toml value)
 try:
     from importlib.metadata import version as _pkg_version

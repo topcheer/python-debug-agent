@@ -161,6 +161,7 @@ def get_logging_config() -> dict:
 @debug_tool(
     "set_log_level",
     "Dynamically set a logger's level (DEBUG/INFO/WARNING/ERROR/CRITICAL)",
+    mutating=True,
 )
 def set_log_level(
     level: str = ToolParam("Level name: DEBUG, INFO, WARNING, ERROR, or CRITICAL"),

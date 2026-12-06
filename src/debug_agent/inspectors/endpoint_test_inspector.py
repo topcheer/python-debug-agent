@@ -11,11 +11,79 @@ Route coverage is computed against Flask/Django URL maps.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import (
+    ERR_MUTATING_DISABLED,
+    ToolParam,
+    debug_tool,
+    is_safe_http_method,
+    mutating_tools_allowed,
+)
+
+
+# ─── Target validation (SSRF guard) ──────────────────────────────────────────
+
+# Non-loopback hosts that test_endpoint / batch_test_endpoints may target.
+# Comma-separated, exact host match, case-insensitive. Read on every call so a
+# test (or an operator reload) does not have to restart the process.
+ALLOWED_HOSTS_ENV = "DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS"
+
+ERR_TARGET_REJECTED = (
+    "endpoint target rejected: only loopback hosts or hosts in "
+    + ALLOWED_HOSTS_ENV
+    + " are allowed"
+)
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback  # 127.0.0.0/8, ::1
+    except ValueError:
+        return False
+
+
+def _allowed_hosts() -> set[str]:
+    import os
+
+    raw = os.environ.get(ALLOWED_HOSTS_ENV, "")
+    return {part.strip().lower() for part in raw.split(",") if part.strip()}
+
+
+def _validate_target(base_url: str) -> dict[str, Any] | None:
+    """Refuse endpoints that are neither http(s) loopback nor explicitly allowed.
+
+    ``base_url`` is caller-supplied (the LLM fills it in), so without this check
+    the tool is a server-side request forgery primitive against cloud metadata
+    services and internal hosts. Returns an error dict to hand back to the
+    caller, or None when the target is acceptable.
+    """
+    try:
+        parts = urlsplit(base_url)
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        parts.port  # noqa: B018 - accessed only to raise on a non-numeric port
+    except ValueError:  # malformed URL (bad IPv6 literal, non-numeric port, ...)
+        return {"status": None, "error": ERR_TARGET_REJECTED, "url": base_url}
+
+    ok = (
+        scheme in ("http", "https")
+        and host is not None
+        and (_is_loopback_host(host) or host.lower() in _allowed_hosts())
+    )
+    if ok:
+        return None
+    return {
+        "status": None,
+        "error": ERR_TARGET_REJECTED,
+        "url": base_url,
+    }
 
 
 # ─── HTTP backend ──────────────────────────────────────────────────────────────
@@ -30,6 +98,12 @@ def _make_request(
     timeout: float = 10.0,
 ) -> dict[str, Any]:
     """Send an HTTP request and return a normalised response dict."""
+    # Guards both backends (httpx and the urllib fallback) and therefore both
+    # tools: nothing is sent until the target has passed validation.
+    rejected = _validate_target(base_url)
+    if rejected is not None:
+        return rejected
+
     url = base_url.rstrip("/") + "/" + path.lstrip("/")
 
     # Prefer httpx if available
@@ -64,8 +138,17 @@ def _make_request(
         pass
 
     # Fallback: urllib.request
-    import urllib.request
     import urllib.error
+    import urllib.request
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        """httpx does not follow redirects by default; neither do we. Otherwise a
+        loopback endpoint could redirect the tool to a non-validated host."""
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
 
     data = None
     req_headers = dict(headers) if headers else {}
@@ -77,7 +160,7 @@ def _make_request(
 
     start = time.time()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             elapsed_ms = round((time.time() - start) * 1000, 2)
             raw = resp.read()
             resp_headers = dict(resp.headers)
@@ -199,8 +282,18 @@ def test_endpoint(
     base_url: str | None = None,
     timeout: float = 0.0,
 ) -> dict:
-    url = base_url or _resolve_base_url()
+    url = base_url if base_url is not None else _resolve_base_url()
     to = timeout if timeout else 10.0
+    full_url = f"{url.rstrip('/')}/{path.lstrip('/')}"
+
+    # Non-safe methods change state in the host app: read-only unless opted in.
+    method = method or "GET"
+    if not is_safe_http_method(method) and not mutating_tools_allowed():
+        return {
+            "status": None,
+            "error": f"{method.upper()} {path} is {ERR_MUTATING_DISABLED}",
+            "url": full_url,
+        }
 
     try:
         return _make_request(url, method, path, headers, body, timeout=to)
@@ -208,7 +301,7 @@ def test_endpoint(
         return {
             "status": None,
             "error": f"{type(exc).__name__}: {exc}",
-            "url": f"{url.rstrip('/')}/{path.lstrip('/')}",
+            "url": full_url,
         }
 
 
@@ -220,23 +313,39 @@ def batch_test_endpoints(
     tests: list[dict] = ToolParam("List of test dicts: {method, path, headers, body, expect_status, expect_body_contains}"),
     base_url: str | None = None,
 ) -> dict:
-    url = base_url or _resolve_base_url()
+    url = base_url if base_url is not None else _resolve_base_url()
+    allow_unsafe = mutating_tools_allowed()
     results: list[dict[str, Any]] = []
     passed = 0
     failed = 0
 
     for test in tests:
-        method = test.get("method", "GET")
+        method = test.get("method") or "GET"
         path = test.get("path", "/")
         headers = test.get("headers")
         body = test.get("body")
         timeout = test.get("timeout", 10.0)
 
+        # Non-safe methods change state in the host app: read-only unless opted
+        # in. Only this entry is refused; the remaining entries continue.
+        if not is_safe_http_method(method) and not allow_unsafe:
+            results.append({
+                "method": method,
+                "path": path,
+                "status": None,
+                "duration_ms": None,
+                "passed": False,
+                "assertions": None,
+                "error": f"{method.upper()} {path} is {ERR_MUTATING_DISABLED}",
+            })
+            failed += 1
+            continue
+
         resp = _make_request(url, method, path, headers, body, timeout=timeout)
 
         # Assertions
         assertions: list[dict[str, Any]] = []
-        all_passed = True
+        all_passed = resp.get("error") is None  # a request that failed cannot pass
 
         expected_status = test.get("expect_status")
         if expected_status is not None:

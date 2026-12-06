@@ -199,6 +199,7 @@ def get_cache_keys(
 @debug_tool(
     "clear_cache",
     "Clear a registered cache (lru_cache: cache_clear, cachetools/django: clear)",
+    mutating=True,
 )
 def clear_cache(
     name: str = ToolParam("Cache name"),

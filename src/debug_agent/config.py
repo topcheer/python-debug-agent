@@ -3,13 +3,64 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
+
+_TRUE_VALUES = {"1", "t", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "f", "false", "no", "off"}
+
+
+def _env_int(key: str, default: int) -> int:
+    """Read an integer env var; unset, malformed or negative values fall back to the default."""
+    raw = os.getenv(key)
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    """Read a boolean env var; unset or unrecognised values fall back to the default."""
+    raw = os.getenv(key)
+    if not raw:
+        return default
+    lowered = raw.strip().lower()
+    if lowered in _TRUE_VALUES:
+        return True
+    if lowered in _FALSE_VALUES:
+        return False
+    return default
+
+
+def _install_secret_accessor(cls, doc: str):
+    """Make ``cls.api_key`` both an init parameter and a read/write attribute.
+
+    The key is declared as an ``InitVar`` so it is not a dataclass field (it is
+    excluded from ``dataclasses.asdict`` and ``repr``) and is stored as
+    ``_api_key`` by ``__post_init__``. dataclasses resets the class attribute of
+    an InitVar to its default while it processes the class, so the accessor
+    cannot live inside the class body and is installed afterwards.
+    """
+
+    def _get(self) -> str:
+        return self._api_key
+
+    def _set(self, value):
+        self._api_key = value or ""
+
+    setattr(cls, "api_key", property(_get, _set, doc=doc))
 
 
 @dataclass
 class LLMConfig:
+    """LLM provider settings. ``api_key`` is init-only and never serialised (see AgentConfig)."""
+
     base_url: str = "https://open.bigmodel.cn/api/coding/paas/v4"
-    api_key: str = ""
+    # LLM secret. Init-only (InitVar), stored as ``_api_key``: not a dataclass
+    # field, so excluded from dataclasses.asdict and repr. Accessor installed below.
+    api_key: InitVar[str] = ""
     model: str = "glm-5.2"
     temperature: float = 0.3
     max_tokens: int = 4096
@@ -20,18 +71,68 @@ class LLMConfig:
     retry_max_delay_ms: int = 30000
     context_window_tokens: int = 100000
 
+    def __post_init__(self, api_key: str):
+        self._api_key = api_key or ""
+
 
 @dataclass
 class AgentConfig:
+    """All configuration for the debug agent (agent-level hardening + LLM settings).
+
+    ``api_key`` is an init-only value: it can be passed to the constructor (or
+    ``dataclasses.replace``) but is stored as ``_api_key`` so that neither ``repr``
+    nor ``dataclasses.asdict`` ever serialises the secret.
+    """
+
+    # false -> every agent endpoint answers 404 (nothing is mounted).
     enabled: bool = True
     base_path: str = "/agent"
+
+    # When non-empty, the UI page and ALL /api/* require the key. Empty = no auth.
+    # InitVar, stored as ``_api_key``: neither a dataclass field (so excluded
+    # from dataclasses.asdict) nor part of repr. Accessor installed below.
+    api_key: InitVar[str] = ""
+
+    # Access-Control-Allow-Origin. With api_key set, "*" emits no CORS headers.
+    cors_origin: str = "*"
+
+    # In-memory session table cap (LRU eviction; 0 = unlimited) and idle TTL in
+    # seconds after which a session starts with fresh history (0 = never).
+    max_sessions: int = 200
+    session_ttl_seconds: int = 3600
+
+    # Stored messages per session; oldest whole rounds dropped (0 = unlimited).
+    max_history_messages: int = 100
+
+    # POST body size limit in bytes (413 beyond; 0 = unlimited).
+    max_body_bytes: int = 1048576
+
+    # POST /api/chat requests per client IP per minute (0 = unlimited).
+    rate_limit_per_minute: int = 60
+
+    # Opt in to tools with side effects (trigger_gc, set_log_level, clear_cache
+    # and non-GET/HEAD/OPTIONS requests through test_endpoint). Off by default:
+    # troubleshooting is read-only.
+    allow_mutating_tools: bool = False
+
     llm: LLMConfig = field(default_factory=LLMConfig)
+
+    def __post_init__(self, api_key: str):
+        self._api_key = api_key or ""
 
     @classmethod
     def from_env(cls) -> AgentConfig:
         return cls(
-            enabled=os.getenv("DEBUG_AGENT_ENABLED", "true").lower() == "true",
+            enabled=_env_bool("DEBUG_AGENT_ENABLED", True),
             base_path=os.getenv("DEBUG_AGENT_BASE_PATH", "/agent"),
+            api_key=os.getenv("DEBUG_AGENT_API_KEY", ""),
+            cors_origin=os.getenv("DEBUG_AGENT_CORS_ORIGIN", "*"),
+            max_sessions=_env_int("DEBUG_AGENT_MAX_SESSIONS", 200),
+            session_ttl_seconds=_env_int("DEBUG_AGENT_SESSION_TTL_SECONDS", 3600),
+            max_history_messages=_env_int("DEBUG_AGENT_MAX_HISTORY", 100),
+            max_body_bytes=_env_int("DEBUG_AGENT_MAX_BODY_BYTES", 1048576),
+            rate_limit_per_minute=_env_int("DEBUG_AGENT_RATE_LIMIT", 60),
+            allow_mutating_tools=_env_bool("DEBUG_AGENT_ALLOW_MUTATING_TOOLS", False),
             llm=LLMConfig(
                 base_url=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
                 api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", ""),
@@ -46,3 +147,18 @@ class AgentConfig:
                 context_window_tokens=int(os.getenv("LLM_CONTEXT_WINDOW_TOKENS", "100000")),
             ),
         )
+
+
+def _get_api_key(self: AgentConfig) -> str:
+    return self._api_key
+
+
+def _set_api_key(self: AgentConfig, value: str):
+    self._api_key = value or ""
+
+
+_install_secret_accessor(LLMConfig, "The LLM provider API key (never included in repr/asdict).")
+
+AgentConfig.api_key = property(
+    _get_api_key, _set_api_key, doc="The configured agent API key (never included in repr/asdict)."
+)

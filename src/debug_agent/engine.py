@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 from typing import Any
 
 from debug_agent.chat_session import ChatSession
@@ -17,6 +19,32 @@ from debug_agent.system_prompt_builder import SystemPromptBuilder
 from debug_agent.tool_registry import registry
 
 logger = logging.getLogger("debug_agent")
+
+# The unauthenticated warning is emitted once per process, however many engines
+# are constructed (mirrors warnOnce in go-debug-agent).
+_warn_lock = threading.Lock()
+_warned_unauthenticated = False
+
+
+def _warn_if_unauthenticated(config: AgentConfig):
+    """Log a one-line warning when the agent is mounted without an API key.
+
+    Anyone who can reach the port can then drive the LLM and every diagnostic
+    tool. This does not change behaviour - only the operator can decide whether
+    the port is reachable. Goes to the ``debug_agent`` logger, never stdout.
+    """
+    global _warned_unauthenticated
+    if config.api_key:
+        return
+    with _warn_lock:
+        if _warned_unauthenticated:
+            return
+        _warned_unauthenticated = True
+    logger.warning(
+        "[debug-agent] WARNING: DEBUG_AGENT_API_KEY is not set - the agent UI and API are "
+        "unauthenticated; anyone who can reach this port can drive the LLM and diagnostic "
+        "tools (safe on localhost only)."
+    )
 
 
 class ChatCallback:
@@ -61,6 +89,13 @@ class DebugEngine:
         self.llm = LLMClient(config.llm)
         self.tools = registry
         self._sessions: dict[str, ChatSession] = {}
+        # Guards the session table (worker threads call the engine concurrently).
+        self._sessions_lock = threading.RLock()
+
+        # Applied before the system prompt is built so hidden (mutating) tools
+        # are neither advertised to the LLM nor listed in the prompt.
+        registry.set_allow_mutating_tools(config.allow_mutating_tools)
+        _warn_if_unauthenticated(config)
 
         self.prompt_builder = SystemPromptBuilder(registry)
         self.system_prompt = self.prompt_builder.build()
@@ -78,14 +113,44 @@ class DebugEngine:
         self._run_tool_loop(session, callback)
 
     def clear_session(self, session_id: str = "default"):
-        session = self._sessions.get(session_id)
-        if session:
-            session.clear()
+        with self._sessions_lock:
+            session = self._sessions.get(session_id)
+            if session:
+                session.clear()
 
     def _get_or_create_session(self, session_id: str) -> ChatSession:
-        if session_id not in self._sessions:
-            self._sessions[session_id] = ChatSession(session_id)
-        return self._sessions[session_id]
+        if not session_id:
+            session_id = "default"
+        with self._sessions_lock:
+            session = self._sessions.get(session_id)
+            if session is not None:
+                if self._session_expired(session):
+                    # Idle beyond the TTL: drop the stale history and start over.
+                    session = self._new_session(session_id)
+                    self._sessions[session_id] = session
+                return session
+
+            session = self._new_session(session_id)
+            self._sessions[session_id] = session
+            self._evict_overflow_sessions()
+            return session
+
+    def _new_session(self, session_id: str) -> ChatSession:
+        return ChatSession(session_id, max_history=self.config.max_history_messages)
+
+    def _session_expired(self, session: ChatSession) -> bool:
+        ttl = self.config.session_ttl_seconds
+        return ttl > 0 and time.time() - session.last_active_at > ttl
+
+    def _evict_overflow_sessions(self):
+        """Keep the session table within max_sessions by dropping the
+        least-recently-active session. 0 disables the cap.
+        """
+        cap = self.config.max_sessions
+        if cap <= 0 or len(self._sessions) <= cap:
+            return
+        oldest_id = min(self._sessions, key=lambda sid: self._sessions[sid].last_active_at)
+        del self._sessions[oldest_id]
 
     # ==================== Core Tool-Calling Loop ====================
 

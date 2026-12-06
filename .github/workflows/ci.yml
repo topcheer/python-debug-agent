@@ -45,5 +45,8 @@ jobs:
           print(f'OK: {len(schemas)} tools registered')
           "
 
+      - name: Run tests
+        run: python -m pytest -q
+
       - name: Build check
         run: pip install build && python -m build --sdist --wheel
