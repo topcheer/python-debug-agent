@@ -1,12 +1,12 @@
 # Python Debug Agent
 
 [![debug-agent-py](https://img.shields.io/pypi/v/debug-agent-py.svg)](https://pypi.org/project/debug-agent-py/)
-![Tools](https://img.shields.io/badge/tools-115-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-39-green)
+![Tools](https://img.shields.io/badge/tools-117-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-40-green)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
 ![PyPI](https://img.shields.io/badge/PyPI-debug--agent--py-3776AB)
 
-An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, and more — **115 diagnostic tools across 39 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, outbound HTTP client defaults, DNS, and more — **117 diagnostic tools across 40 inspectors**.
 
 ## Version Support
 
@@ -87,11 +87,11 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **115 diagnostic tools** across **39 inspectors** (112 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **117 diagnostic tools** across **40 inspectors** (113 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Works with Flask, FastAPI, and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (115)
+## Inspectors & Tools (117)
 
 ### Memory Inspector
 | Tool | Description |
@@ -256,6 +256,16 @@ def _end_tracking(response):
 | `get_http_pool_stats` | HTTP client connection pool stats (connections, keepalive, timeouts) |
 | `get_outbound_summary` | Aggregated outbound HTTP call stats (total, avg latency, error rate) |
 
+### HTTP Client Defaults & DNS Inspector
+Answers "can a hung downstream hang this process forever?" by reading the standard library's own defaults. No network I/O apart from the DNS lookup itself; application-specific clients (`requests.Session`, `httpx.Client`) are never inspected.
+
+| Tool | Description |
+|------|-------------|
+| `get_http_client_config` | Effective defaults of the default outbound HTTP client (`urllib.request` / `http.client`): connect/read/overall timeouts, keep-alive, pool limits, proxy, redirects and TLS, with warnings for missing timeouts |
+| `get_dns_info` | Resolve a hostname through the system resolver (lookup only, no connection) with timing, plus nameservers, search domains and options from `/etc/resolv.conf` |
+
+`get_http_client_config` reads `socket.getdefaulttimeout()` (applies to both connect and read; `null` = none), `urllib.request.getproxies()` (mode `env`/`none`; credentials are redacted), `HTTPRedirectHandler.max_redirections` and a fresh `ssl.create_default_context()`; pool fields are `null` because `urllib.request` sends `Connection: close` on every request. The exact warning strings ("No overall request timeout...", "No connect timeout", "No response timeout...", "TLS certificate verification is disabled on the default client") are shared with the other ports. `get_dns_info` bounds the lookup to 5 s and turns a failure into `error`; it warns when resolution takes more than 500 ms or when `ndots` is 3+ with several search domains.
+
 ### File Descriptor Inspector
 | Tool | Description |
 |------|-------------|
@@ -372,7 +382,7 @@ def _end_tracking(response):
 |------|-------------|
 | `get_scheduled_jobs` | List scheduled jobs from APScheduler, Celery beat, or custom registrations |
 | `get_job_history` | Get execution history for a specific scheduled job |
-| `run_scheduled_job_now` | Manually trigger a registered scheduled job and record its result |
+| `run_scheduled_job_now` | Manually trigger a registered scheduled job and record its result *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 
 ### Security Inspector
 | Tool | Description |
@@ -416,7 +426,7 @@ def check_redis():
 | `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped) |
 | `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond) |
 | `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
-| `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
+| `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `run_scheduled_job_now`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host, case-insensitive). Loopback is always allowed; everything else is rejected |
 
 ### Troubleshooting is read-only by default

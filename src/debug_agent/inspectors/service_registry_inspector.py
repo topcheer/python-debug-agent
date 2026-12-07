@@ -150,12 +150,13 @@ def get_registered_services() -> dict:
     "Show loaded Python modules filtered to project/app modules (excludes stdlib)",
 )
 def get_service_dependencies(
-    prefix: str = ToolParam("Filter by module name prefix (empty = all project modules)", required=False),
+    prefix: str = ToolParam("Filter by module name prefix (empty = all project modules)", required=False, default=""),
 ) -> dict:
     project_modules = []
+    prefix = str(prefix or "").lower()
 
     for name in sorted(sys.modules.keys()):
-        if prefix and not name.lower().startswith(prefix.lower()):
+        if prefix and not name.lower().startswith(prefix):
             continue
 
         mod = sys.modules.get(name)

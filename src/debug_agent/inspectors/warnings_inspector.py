@@ -8,7 +8,7 @@ import warnings
 from collections import deque
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 
 # ─── Capture buffer ──────────────────────────────────────────────────────────
@@ -16,7 +16,8 @@ from debug_agent.tool_registry import debug_tool, ToolParam
 _warnings_lock = threading.Lock()
 _warning_buffer: deque = deque(maxlen=200)
 
-# Save the original hook so we can chain to it (e.g. print to stderr).\n_orig_showwarning = warnings.showwarning
+# Save the original hook so we can chain to it (e.g. print to stderr).
+_orig_showwarning = warnings.showwarning
 
 
 def _capture_showwarning(message, category, filename, lineno, file=None, line=None):
@@ -50,14 +51,15 @@ warnings.showwarning = _capture_showwarning
     "List captured runtime warnings (message, category, filename, line) and active warning filters",
 )
 def get_warnings(
-    limit: int = ToolParam("Max number of recent warnings to return", required=False),
+    limit: int = ToolParam("Max number of recent warnings to return (default 50)", required=False, default=50),
 ) -> dict:
     with _warnings_lock:
         entries = list(_warning_buffer)
 
     total = len(entries)
-    if limit:
-        entries = entries[-limit:]
+    n = positive_int(limit, 0)
+    if n:
+        entries = entries[-n:]
     # Most recent first
     entries = list(reversed(entries))
 

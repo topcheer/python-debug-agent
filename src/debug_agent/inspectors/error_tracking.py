@@ -16,7 +16,7 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 
 # ─── Ring buffer & state ──────────────────────────────────────────────────────
@@ -118,11 +118,12 @@ def _get_all() -> list[dict]:
     "Get recent unhandled exceptions from the in-memory ring buffer (max 50)",
 )
 def get_recent_errors(
-    limit: int = ToolParam("Max results to return", required=False),
+    limit: int = ToolParam("Max results to return (default 20, max 50)", required=False, default=20),
 ) -> dict:
     errors = _get_all()
-    if limit:
-        errors = errors[-limit:]
+    n = positive_int(limit, 0)
+    if n:
+        errors = errors[-n:]
     return {
         "total_captured": len(_error_buffer),
         "buffer_max": _MAX_BUFFER,

@@ -63,8 +63,9 @@ def _detect_type(cache_obj: Any) -> str:
     "Get stats for registered caches (lru_cache, cachetools, django, custom)",
 )
 def get_cache_info(
-    name: str = ToolParam("Cache name (omit for all registered caches)", required=False),
+    name: str = ToolParam("Cache name (omit for all registered caches)", required=False, default=""),
 ) -> dict:
+    name = str(name or "")
     if name:
         cache_obj = _registered_caches.get(name)
         if cache_obj is None:
@@ -156,8 +157,10 @@ def _inspect_cache(name: str, cache_obj: Any) -> dict[str, Any]:
 )
 def get_cache_keys(
     name: str = ToolParam("Cache name"),
-    prefix: str = ToolParam("Optional key prefix to filter by", required=False),
+    prefix: str = ToolParam("Optional key prefix to filter by", required=False, default=""),
 ) -> dict:
+    if not isinstance(name, str):
+        name = str(name)
     cache_obj = _registered_caches.get(name)
     if cache_obj is None:
         return {"error": f"No cache registered with name '{name}'"}
@@ -186,7 +189,7 @@ def get_cache_keys(
         return {"error": f"Could not enumerate keys: {exc}"}
 
     if prefix:
-        keys = [k for k in keys if str(k).startswith(prefix)]
+        keys = [k for k in keys if str(k).startswith(str(prefix))]
 
     return {
         "name": name,
@@ -204,6 +207,8 @@ def get_cache_keys(
 def clear_cache(
     name: str = ToolParam("Cache name"),
 ) -> dict:
+    if not isinstance(name, str):
+        name = str(name)
     cache_obj = _registered_caches.get(name)
     if cache_obj is None:
         return {"error": f"No cache registered with name '{name}'"}

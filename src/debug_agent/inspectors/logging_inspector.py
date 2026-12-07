@@ -6,7 +6,7 @@ import logging
 from collections import deque
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 
 # ─── In-memory ring buffer ───────────────────────────────────────────────────
@@ -117,12 +117,13 @@ def get_logging_tree() -> dict:
     "Return recent log records from the built-in ring buffer (timestamp, level, logger, message, module, line)",
 )
 def get_recent_logs(
-    limit: int = ToolParam("Max number of recent log entries to return", required=False),
+    limit: int = ToolParam("Max number of recent log entries to return (default 50)", required=False, default=50),
 ) -> dict:
     entries = list(_log_buffer)
     total = len(entries)
-    if limit:
-        entries = entries[-limit:]
+    n = positive_int(limit, 0)
+    if n:
+        entries = entries[-n:]
     # Most recent first
     entries = list(reversed(entries))
     return {"total": total, "returned": len(entries), "entries": entries}
@@ -165,9 +166,9 @@ def get_logging_config() -> dict:
 )
 def set_log_level(
     level: str = ToolParam("Level name: DEBUG, INFO, WARNING, ERROR, or CRITICAL"),
-    logger_name: str = ToolParam("Logger name (use 'root' for the root logger)", required=False),
+    logger_name: str = ToolParam("Logger name (default 'root' for the root logger)", required=False, default="root"),
 ) -> dict:
-    level_upper = level.upper().strip()
+    level_upper = str(level).upper().strip()
     level_map = {
         "DEBUG": logging.DEBUG,
         "INFO": logging.INFO,

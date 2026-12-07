@@ -128,9 +128,13 @@ def get_memory_allocations() -> dict:
 
 @debug_tool("get_tracemalloc_status", "Check if tracemalloc is enabled and its configuration")
 def get_tracemalloc_status() -> dict:
+    traced_mb = 0.0
+    if tracemalloc.is_tracing():
+        # get_traced_memory() returns (current, peak) in bytes; the peak is not
+        # the current usage and must not be summed as if they were blocks.
+        current, _peak = tracemalloc.get_traced_memory()
+        traced_mb = current / 1024 / 1024
     return {
         "enabled": tracemalloc.is_tracing(),
-        "traced_memory_mb": round(sum((c.size for c in tracemalloc.get_traced_memory())) / 1024 / 1024, 2)
-        if tracemalloc.is_tracing()
-        else 0,
+        "traced_memory_mb": round(traced_mb, 2),
     }

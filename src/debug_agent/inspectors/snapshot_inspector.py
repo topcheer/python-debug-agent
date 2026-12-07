@@ -21,6 +21,14 @@ _next_id: int = 1
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
 
+def _snapshot_id(value: Any) -> Any:
+    """Accept the id the LLM sent (``2`` or ``"2"``) as the stored integer key."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def _get_rss_mb() -> float | None:
     """Return RSS in MB via resource module or psutil."""
     try:
@@ -239,8 +247,8 @@ def compare_snapshots(
     snapshot1_id: int = ToolParam("First (older) snapshot ID"),
     snapshot2_id: int = ToolParam("Second (newer) snapshot ID"),
 ) -> dict:
-    entry1 = _snapshots.get(snapshot1_id)
-    entry2 = _snapshots.get(snapshot2_id)
+    entry1 = _snapshots.get(_snapshot_id(snapshot1_id))
+    entry2 = _snapshots.get(_snapshot_id(snapshot2_id))
 
     if entry1 is None:
         return {"error": f"Snapshot {snapshot1_id} not found. Available: {list(_snapshots.keys())}"}

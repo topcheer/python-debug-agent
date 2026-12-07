@@ -9,6 +9,7 @@ Register a FastAPI app at runtime so the inspector can reach it:
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -48,7 +49,9 @@ def _find_fastapi_apps() -> dict[str, Any]:
             if attr_name.startswith("_"):
                 continue
             try:
-                obj = getattr(mod, attr_name)
+                with warnings.catch_warnings():  # introspection must not surface library deprecations
+                    warnings.simplefilter("ignore")
+                    obj = getattr(mod, attr_name)
                 if isinstance(obj, fastapi.FastAPI):
                     key = f"{mod.__name__}.{attr_name}"
                     if key not in apps:
@@ -101,7 +104,7 @@ def _describe_pydantic_model(model_cls: Any) -> dict[str, Any]:
     "Get FastAPI OpenAPI schema and Pydantic models with field types from registered apps",
 )
 def get_fastapi_openapi(
-    name: str = ToolParam("App name (omit to list all registered apps)", required=False),
+    name: str = ToolParam("App name (omit to list all registered apps)", required=False, default=""),
 ) -> dict:
     if not _fastapi_available():
         return {"error": "FastAPI is not installed"}
@@ -113,6 +116,7 @@ def get_fastapi_openapi(
             "registered_count": 0,
         }
 
+    name = str(name or "")
     if name:
         app = apps.get(name)
         if app is None:

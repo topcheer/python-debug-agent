@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 
 # ─── Module-level state ───────────────────────────────────────────────────────
@@ -73,7 +73,7 @@ def _extract_functions(stats: pstats.Stats, limit: int, sort_by: str) -> list[di
     {"duration_seconds": ToolParam("Auto-stop duration in seconds", required=False)},
 )
 def start_cpu_profile(
-    duration_seconds: int = ToolParam("Auto-stop duration in seconds", required=False),
+    duration_seconds: int = ToolParam("Auto-stop duration in seconds (default 10)", required=False, default=10),
 ) -> dict:
     global _profiler, _timer
     with _lock:
@@ -83,7 +83,7 @@ def start_cpu_profile(
         _profiler = cProfile.Profile()
         _profiler.enable()
 
-        duration = duration_seconds if duration_seconds and duration_seconds > 0 else 10
+        duration = positive_int(duration_seconds, 10)
         _timer = threading.Timer(duration, _auto_stop)
         _timer.daemon = True
         _timer.start()
@@ -141,15 +141,15 @@ def stop_cpu_profile() -> dict:
     },
 )
 def get_top_functions(
-    limit: int = ToolParam("Max number of functions to return", required=False),
-    sort_by: str = ToolParam("Sort key: cumulative, self, or calls", required=False),
+    limit: int = ToolParam("Max number of functions to return (default 20)", required=False, default=20),
+    sort_by: str = ToolParam("Sort key: cumulative (default), self, or calls", required=False, default="cumulative"),
 ) -> dict:
     global _last_stats
 
     if _last_stats is None:
         return {"error": "No profiling data available. Run start_cpu_profile then stop_cpu_profile first."}
 
-    n = limit if limit and limit > 0 else 20
+    n = positive_int(limit, 20)
     sb = sort_by if sort_by in ("cumulative", "self", "calls") else "cumulative"
 
     top = _extract_functions(_last_stats, n, sb)

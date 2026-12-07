@@ -7,14 +7,14 @@ import tracemalloc
 from collections import Counter
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import ToolParam, debug_tool, positive_int
 
 
 @debug_tool(
     "get_tracemalloc_stats",
     "Get Python tracemalloc statistics: top allocations by file/line, traced memory",
 )
-def get_tracemalloc_stats(limit: int = ToolParam("Max number of top allocations to return", required=False)) -> dict:
+def get_tracemalloc_stats(limit: int = ToolParam("Max number of top allocations to return (default 20)", required=False, default=20)) -> dict:
     if not tracemalloc.is_tracing():
         try:
             tracemalloc.start(10)
@@ -26,7 +26,7 @@ def get_tracemalloc_stats(limit: int = ToolParam("Max number of top allocations 
     current, peak = tracemalloc.get_traced_memory()
 
     allocations = []
-    n = limit if limit and limit > 0 else 20
+    n = positive_int(limit, 20)
     for stat in top[:n]:
         frame = stat.traceback[0]
         allocations.append({
@@ -48,13 +48,13 @@ def get_tracemalloc_stats(limit: int = ToolParam("Max number of top allocations 
     "get_object_counts",
     "Count live Python objects by type via gc.get_objects() summary",
 )
-def get_object_counts(limit: int = ToolParam("Max number of type entries to return", required=False)) -> dict:
+def get_object_counts(limit: int = ToolParam("Max number of type entries to return (default 20)", required=False, default=20)) -> dict:
     all_objects = gc.get_objects()
     type_counter: Counter = Counter()
     for obj in all_objects:
         type_counter[type(obj).__name__] += 1
 
-    n = limit if limit and limit > 0 else 20
+    n = positive_int(limit, 20)
     top_types = type_counter.most_common(n)
     return {
         "total_objects": len(all_objects),

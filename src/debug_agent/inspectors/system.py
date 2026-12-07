@@ -24,10 +24,11 @@ def get_process_info() -> dict:
     # Container detection
     in_container = os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
     try:
-        with open("/proc/1/cgroup", "t") as f:
-            if "docker" in f.read() or "kubepods" in f.read():
-                in_container = True
-    except (FileNotFoundError, IOError):
+        with open("/proc/1/cgroup", "r") as f:
+            cgroup = f.read()
+        if "docker" in cgroup or "kubepods" in cgroup or "containerd" in cgroup:
+            in_container = True
+    except OSError:
         pass
 
     return {

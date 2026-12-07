@@ -198,7 +198,7 @@ def _compute_dbsize(info: dict) -> int:
     "Measure Redis PING latency over 10 samples (min/avg/max in ms) for each registered client",
 )
 def get_redis_latency(
-    samples: int = ToolParam("Number of PING samples to take (default 10)", required=False),
+    samples: int = ToolParam("Number of PING samples to take (default 10, max 50)", required=False, default=10),
 ) -> dict:
     clients = _ensure_clients()
     if clients is None:

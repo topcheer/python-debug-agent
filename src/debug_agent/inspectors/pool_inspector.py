@@ -11,6 +11,7 @@ Also auto-detects SQLAlchemy engine pools via ``engine.pool``.
 from __future__ import annotations
 
 import time
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -84,7 +85,9 @@ def _detect_sqlalchemy_pools() -> list[tuple[str, Any]]:
             if attr_name.startswith("_"):
                 continue
             try:
-                obj = getattr(mod, attr_name)
+                with warnings.catch_warnings():  # introspection must not surface library deprecations
+                    warnings.simplefilter("ignore")
+                    obj = getattr(mod, attr_name)
                 if isinstance(obj, Engine):
                     pool = getattr(obj, "pool", None)
                     if pool is not None and id(pool) not in seen:

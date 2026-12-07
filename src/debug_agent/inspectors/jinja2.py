@@ -8,6 +8,7 @@ environment. They degrade gracefully when Jinja2 is not installed.
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -58,7 +59,11 @@ def _find_jinja_env() -> Any | None:
                 if attr_name.startswith("_"):
                     continue
                 try:
-                    obj = getattr(mod, attr_name)
+                    # Scanning arbitrary modules can touch deprecated attributes
+                    # (typing.re, typing.io, package __version__); do not surface that noise.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        obj = getattr(mod, attr_name)
                     if isinstance(obj, flask.Flask):
                         return obj.jinja_env
                 except Exception:
@@ -72,7 +77,11 @@ def _find_jinja_env() -> Any | None:
                 if attr_name.startswith("_"):
                     continue
                 try:
-                    obj = getattr(mod, attr_name)
+                    # Scanning arbitrary modules can touch deprecated attributes
+                    # (typing.re, typing.io, package __version__); do not surface that noise.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        obj = getattr(mod, attr_name)
                     if isinstance(obj, jinja2.Environment):
                         return obj
                 except Exception:

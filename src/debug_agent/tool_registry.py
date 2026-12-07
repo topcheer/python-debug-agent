@@ -42,11 +42,18 @@ class ToolDefinition:
                 continue
             ptype = hints.get(pname, str)
             json_type = _python_type_to_json(ptype)
-            tp = self.params.get(pname)
+            # The descriptor may live in ``params`` or inline in the signature
+            # (``limit: int = ToolParam(..., required=False)``); the explicit
+            # ``params`` entry wins.
+            tp = self.params.get(pname) or _descriptor_of(param)
             desc = tp.description if tp else ""
             properties[pname] = {"type": json_type, "description": desc}
 
-            if param.default is pyinspect.Parameter.empty and (not tp or tp.required):
+            if param.default is pyinspect.Parameter.empty:
+                if not tp or tp.required:
+                    required.append(pname)
+            elif isinstance(param.default, ToolParam) and param.default.required:
+                # An inline descriptor is the signature default, but the model must still send a value.
                 required.append(pname)
 
         return {
@@ -65,6 +72,76 @@ class ToolDefinition:
     def execute(self, **kwargs) -> Any:
         """Call the underlying function."""
         return self.func(**kwargs)
+
+    def bind_arguments(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Turn the arguments the LLM sent into the function's keyword arguments.
+
+        Tools declare their parameters inline, ``limit: int = ToolParam("...", required=False,
+        default=50)``. The ``ToolParam`` object is the *descriptor*, not a value: when
+        the caller omits ``limit`` the real default (``ToolParam.default``, or ``None``
+        when unset) is passed instead of the descriptor. A required parameter that is
+        missing (absent, ``None`` or blank) raises :class:`MissingArgument` so the
+        registry can answer with a plain ``"<name> is required"`` error instead of
+        a ``TypeError`` from the call.
+        """
+        kwargs: dict[str, Any] = dict(args or {})
+        for pname, param in pyinspect.signature(self.func).parameters.items():
+            if param.kind in (pyinspect.Parameter.VAR_POSITIONAL, pyinspect.Parameter.VAR_KEYWORD):
+                continue  # *args / **kwargs: forwarded as-is
+            if pname == "ctx":
+                kwargs.setdefault(pname, None)  # reserved for a call-context object, never an LLM argument
+                continue
+            declared = _descriptor_of(param)
+            tp = self.params.get(pname) or declared
+            if pname not in kwargs:
+                if declared is not None:
+                    if declared.required:
+                        raise MissingArgument(pname)
+                    kwargs[pname] = declared.default
+                elif param.default is pyinspect.Parameter.empty:
+                    raise MissingArgument(pname)
+                continue
+            required = tp.required if tp is not None else param.default is pyinspect.Parameter.empty
+            if required and _is_blank(kwargs[pname]):
+                raise MissingArgument(pname)
+        return kwargs
+
+
+def _descriptor_of(param: pyinspect.Parameter) -> ToolParam | None:
+    """The ``ToolParam`` used as a parameter's inline default, if any."""
+    default = param.default
+    return default if isinstance(default, ToolParam) else None
+
+
+def _is_blank(value: Any) -> bool:
+    """What the LLM sends for an omitted argument: ``None`` or an empty string."""
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+class MissingArgument(Exception):
+    """A required tool parameter was not supplied."""
+
+    def __init__(self, name: str):
+        super().__init__(name)
+        self.name = name
+
+
+def positive_int(value: Any, default: int) -> int:
+    """Coerce an LLM-supplied argument to a positive ``int``.
+
+    ``None``, booleans, non-numeric strings and non-positive numbers all yield
+    *default*; numeric strings (``"20"``) are accepted. Lets tool bodies apply
+    a limit without guarding against ``None`` or a stray ``ToolParam``.
+    """
+    if isinstance(value, bool):
+        return default
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    if number <= 0 or number != number:
+        return default
+    return int(number)
 
 
 def _python_type_to_json(ptype) -> str:
@@ -132,7 +209,12 @@ class ToolRegistry:
         if tool.mutating and not self._allow_mutating:
             return {"error": f"{name} is {ERR_MUTATING_DISABLED}"}
         try:
-            result = tool.execute(**args)
+            kwargs = tool.bind_arguments(args)
+        except MissingArgument as missing:
+            # Validation error, not an exception: the model can retry with the argument.
+            return {"error": f"{missing.name} is required"}
+        try:
+            result = tool.execute(**kwargs)
             return result
         except Exception as e:
             return {"error": str(e)}
@@ -159,6 +241,15 @@ def debug_tool(
         @debug_tool("get_memory", "Get memory stats", {"detailed": ToolParam("Include details", required=False)})
         def get_memory(detailed: bool = False) -> dict:
             ...
+
+    Parameters may also be declared inline, in which case the ``ToolParam`` is a
+    descriptor rather than the value the function receives::
+
+        def get_recent(limit: int = ToolParam("Max rows", required=False, default=50)) -> dict:
+            ...
+
+    When the LLM omits ``limit`` the registry passes ``50`` (``None`` without a
+    ``default=``); an omitted required parameter yields ``{"error": "limit is required"}``.
 
     Pass ``mutating=True`` for tools with side effects (GC, log level, cache
     clears, non-safe HTTP to the host app): they are hidden from the LLM and

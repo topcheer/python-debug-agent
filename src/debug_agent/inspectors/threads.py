@@ -49,9 +49,15 @@ def get_thread_count() -> dict:
     "Get the Python traceback (stack frames) for a specific thread by name or ID",
 )
 def get_thread_traceback(
-    thread_name: str = ToolParam("Thread name to look up (use 'MainThread' for main thread)", required=False),
-    thread_id: int = ToolParam("Thread identifier (OS-level TID) to look up", required=False),
+    thread_name: str = ToolParam("Thread name to look up (use 'MainThread' for main thread; default: current thread)", required=False, default=""),
+    thread_id: int = ToolParam("Thread identifier (OS-level TID) to look up", required=False, default=None),
 ) -> dict:
+    thread_name = str(thread_name or "")
+    if thread_id is not None and not isinstance(thread_id, int):
+        try:
+            thread_id = int(thread_id)
+        except (TypeError, ValueError):
+            thread_id = None
     frames = sys._current_frames()
     thread_map = {t.ident: t for t in threading.enumerate()}
 

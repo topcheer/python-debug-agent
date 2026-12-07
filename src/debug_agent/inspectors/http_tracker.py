@@ -7,7 +7,7 @@ import threading
 from collections import deque
 from datetime import datetime, timezone
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 
 # Global ring buffer for request tracking
@@ -141,18 +141,20 @@ def get_active_requests(limit: int = 20, min_duration_ms: float = 0) -> dict:
 
 
 @debug_tool("get_recent_requests", "Get recent HTTP requests from the in-memory ring buffer")
-def get_recent_requests(limit: int = ToolParam("Max results to return", required=False)) -> dict:
+def get_recent_requests(limit: int = ToolParam("Max results to return (default 50)", required=False, default=50)) -> dict:
     reqs = _get_all()
-    if limit:
-        reqs = reqs[-limit:]
+    n = positive_int(limit, 0)
+    if n:
+        reqs = reqs[-n:]
     return {"total": len(_request_buffer), "requests": list(reversed(reqs))}
 
 
 @debug_tool("get_slow_requests", "Get slowest HTTP requests sorted by duration")
-def get_slow_requests(threshold_ms: float = ToolParam("Minimum duration in ms", required=False)) -> dict:
+def get_slow_requests(threshold_ms: float = ToolParam("Minimum duration in ms (default 0 = all)", required=False, default=0)) -> dict:
     reqs = _get_all()
-    if threshold_ms:
-        reqs = [r for r in reqs if r["duration_ms"] >= threshold_ms]
+    threshold = _positive_number(threshold_ms, 0.0)
+    if threshold > 0:
+        reqs = [r for r in reqs if r["duration_ms"] >= threshold]
     reqs.sort(key=lambda x: -x["duration_ms"])
     return {"count": len(reqs), "requests": reqs[:20]}
 

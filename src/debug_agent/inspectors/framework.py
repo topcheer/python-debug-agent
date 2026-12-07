@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -14,7 +15,7 @@ def _find_app():
     try:
         import fastapi
         for obj in _walk_module_objects():
-            if isinstance(obj, fastapi.FastAPI):
+            if _is_instance(obj, fastapi.FastAPI):
                 return ("fastapi", obj)
     except ImportError:
         pass
@@ -23,12 +24,26 @@ def _find_app():
     try:
         import flask
         for obj in _walk_module_objects():
-            if isinstance(obj, flask.Flask):
+            if _is_instance(obj, flask.Flask):
                 return ("flask", obj)
     except ImportError:
         pass
 
     return (None, None)
+
+
+def _is_instance(obj: Any, cls: type) -> bool:
+    """``isinstance`` that tolerates exotic module attributes.
+
+    A lazy proxy can raise on any attribute access, including the ``__class__``
+    lookup ``isinstance`` performs: Django's unconfigured ``LazySettings`` raises
+    ``ImproperlyConfigured`` there. Such an object is not an app, so skip it
+    instead of letting the raw exception text become the tool's result.
+    """
+    try:
+        return isinstance(obj, cls)
+    except Exception:
+        return False
 
 
 def _walk_module_objects():
@@ -41,7 +56,9 @@ def _walk_module_objects():
             if attr_name.startswith("_"):
                 continue
             try:
-                obj = getattr(mod, attr_name)
+                with warnings.catch_warnings():  # introspection must not surface library deprecations
+                    warnings.simplefilter("ignore")
+                    obj = getattr(mod, attr_name)
                 if id(obj) not in seen:
                     seen.add(id(obj))
                     yield obj
@@ -96,7 +113,8 @@ def get_middleware() -> dict:
 
 
 @debug_tool("get_installed_packages", "List installed Python packages")
-def get_installed_packages(prefix: str = ToolParam("Filter by prefix (empty = all)", required=False)) -> dict:
+def get_installed_packages(prefix: str = ToolParam("Filter by prefix (empty = all)", required=False, default="")) -> dict:
+    prefix = str(prefix or "").lower()
     try:
         import pkg_resources
         pkgs = sorted(
@@ -104,7 +122,7 @@ def get_installed_packages(prefix: str = ToolParam("Filter by prefix (empty = al
             key=lambda x: x[0].lower(),
         )
         if prefix:
-            pkgs = [(n, v) for n, v in pkgs if n.lower().startswith(prefix.lower())]
+            pkgs = [(n, v) for n, v in pkgs if n.lower().startswith(prefix)]
         return {"total": len(pkgs), "packages": [{"name": n, "version": v} for n, v in pkgs]}
     except ImportError:
         from importlib.metadata import distributions
@@ -118,11 +136,12 @@ def get_installed_packages(prefix: str = ToolParam("Filter by prefix (empty = al
 
 
 @debug_tool("get_environment_variables", "List environment variables (filtered)")
-def get_environment_variables(prefix: str = ToolParam("Filter by prefix (e.g. 'PATH')", required=False)) -> dict:
+def get_environment_variables(prefix: str = ToolParam("Filter by prefix (e.g. 'PATH')", required=False, default="")) -> dict:
     import os
     env = dict(os.environ)
+    prefix = str(prefix or "").upper()
     if prefix:
-        env = {k: v for k, v in env.items() if k.upper().startswith(prefix.upper())}
+        env = {k: v for k, v in env.items() if k.upper().startswith(prefix)}
     # Mask potential secrets
     masked = {}
     for k, v in env.items():

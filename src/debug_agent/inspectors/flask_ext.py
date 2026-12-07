@@ -8,6 +8,7 @@ instance. They degrade gracefully when Flask is not installed.
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -58,7 +59,9 @@ def _find_flask_app():
             if attr_name.startswith("_"):
                 continue
             try:
-                obj = getattr(mod, attr_name)
+                with warnings.catch_warnings():  # introspection must not surface library deprecations
+                    warnings.simplefilter("ignore")
+                    obj = getattr(module, attr_name)
                 if isinstance(obj, flask.Flask):
                     return obj
             except Exception:

@@ -44,6 +44,7 @@ CATEGORY_MAP = {
     "request": "HTTP Requests",
     "http": "HTTP Requests",
     "outbound": "HTTP Requests",
+    "dns": "HTTP Requests",
     # Database
     "sqlalchemy": "Database",
     "db": "Database",

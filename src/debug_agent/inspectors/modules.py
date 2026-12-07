@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -12,26 +13,42 @@ from debug_agent.tool_registry import debug_tool, ToolParam
     "get_loaded_modules",
     "List loaded Python modules (sys.modules) with their versions",
 )
-def get_loaded_modules(prefix: str = ToolParam("Filter by module name prefix (empty = all)", required=False)) -> dict:
+def get_loaded_modules(prefix: str = ToolParam("Filter by module name prefix (empty = all)", required=False, default="")) -> dict:
     results = []
+    prefix = str(prefix or "").lower()
+    # importlib.metadata scans every distribution per call: resolve each top-level
+    # package once (a loaded process has hundreds of submodules per package).
+    package_versions: dict[str, str | None] = {}
     for name in sorted(sys.modules.keys()):
-        if prefix and not name.lower().startswith(prefix.lower()):
+        if prefix and not name.lower().startswith(prefix):
             continue
         mod = sys.modules.get(name)
         if mod is None:
             results.append({"name": name, "version": None, "loaded": False})
             continue
 
-        version = getattr(mod, "__version__", None)
+        # Many packages emit DeprecationWarning when __version__ is read; prefer
+        # importlib.metadata and silence the deprecated attribute access.
+        version = None
+        try:
+            from importlib.metadata import version as _dist_version, PackageNotFoundError
+            version = _dist_version(name.split(".")[0])
+        except Exception:
+            version = None
+        if not version:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                version = getattr(mod, "__version__", None)
         if not version:
             # Try importlib.metadata for installed packages
-            try:
-                from importlib.metadata import version as get_version
-                # Handle submodules by taking the top-level package
-                top_pkg = name.split(".")[0]
-                version = get_version(top_pkg)
-            except Exception:
-                version = None
+            top_pkg = name.split(".")[0]
+            if top_pkg not in package_versions:
+                try:
+                    from importlib.metadata import version as get_version
+                    package_versions[top_pkg] = get_version(top_pkg)
+                except Exception:
+                    package_versions[top_pkg] = None
+            version = package_versions[top_pkg]
 
         results.append({"name": name, "version": version, "file": getattr(mod, "__file__", None)})
 
@@ -82,6 +99,7 @@ def get_import_stats() -> dict:
     "Get detailed information about a specific loaded module",
 )
 def get_module_detail(module_name: str = ToolParam("The module name to inspect (e.g. 'flask', 'debug_agent.engine')")) -> dict:
+    module_name = str(module_name)
     mod = sys.modules.get(module_name)
     if mod is None:
         return {"error": f"Module '{module_name}' is not loaded"}

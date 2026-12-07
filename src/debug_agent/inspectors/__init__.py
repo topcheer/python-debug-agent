@@ -17,6 +17,7 @@ from debug_agent.inspectors import (  # noqa: F401
     flask_ext,
     framework,
     health_inspector,
+    http_client_config,
     http_client_inspector,
     http_tracker,
     jinja2,

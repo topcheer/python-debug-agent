@@ -55,3 +55,87 @@ def test_schema_marks_required_params():
     params = registry.get("test_schema_tool").schema()["function"]["parameters"]
     assert params["required"] == ["query"]
     assert params["properties"]["limit"]["type"] == "integer"
+
+
+# ---------- argument binding: ToolParam descriptors never reach a tool body ----------
+
+
+def _bind_tool(name, func, params=None):
+    registry.register(ToolDefinition(name=name, description="binding test", func=func, params=params or {}))
+    return name
+
+
+def test_inline_toolparam_default_is_substituted_when_omitted():
+    def tool(limit: int = ToolParam("Max rows", required=False, default=7)) -> dict:
+        return {"limit": limit}
+
+    name = _bind_tool("test_bind_default", tool)
+    assert registry.execute(name, {}) == {"limit": 7}
+    assert registry.execute(name, {"limit": 3}) == {"limit": 3}  # an explicit value always wins
+    assert registry.execute(name, {"limit": None}) == {"limit": None}
+
+
+def test_inline_toolparam_without_default_becomes_none():
+    def tool(name_filter: str = ToolParam("Optional filter", required=False)) -> dict:
+        return {"filter": name_filter, "is_param": isinstance(name_filter, ToolParam)}
+
+    name = _bind_tool("test_bind_none", tool)
+    assert registry.execute(name, {}) == {"filter": None, "is_param": False}
+
+
+def test_required_params_missing_yield_plain_error_not_exception():
+    def tool(
+        query: str = ToolParam("Required via descriptor"),
+        rows: int = ToolParam("Optional", required=False, default=5),
+    ) -> dict:
+        return {"query": query, "rows": rows}
+
+    name = _bind_tool("test_bind_required", tool)
+    assert registry.execute(name, {}) == {"error": "query is required"}
+    # None / blank are what the model sends for "omitted"; they are not values.
+    for blank in (None, "", "   "):
+        assert registry.execute(name, {"query": blank, "rows": 2}) == {"error": "query is required"}
+    assert registry.execute(name, {"query": "x"}) == {"query": "x", "rows": 5}
+
+    def plain(value: int) -> dict:  # no ToolParam at all: a bare required positional
+        return {"value": value}
+
+    name = _bind_tool("test_bind_plain", plain)
+    assert registry.execute(name, {}) == {"error": "value is required"}
+    assert registry.execute(name, {"value": 1}) == {"value": 1}
+
+
+def test_required_declared_in_params_dict_is_honoured():
+    def tool(key: str) -> dict:
+        return {"key": key}
+
+    name = _bind_tool("test_bind_params_dict", tool, {"key": ToolParam("Flag key")})
+    assert registry.execute(name, {}) == {"error": "key is required"}
+
+
+def test_kwargs_and_ctx_are_not_validated():
+    def tool(ctx, **rest) -> dict:
+        return {"rest": rest, "ctx": ctx}
+
+    name = _bind_tool("test_bind_kwargs", tool)
+    # ctx is reserved for a call-context object and **kwargs forwards whatever the model sent.
+    assert registry.execute(name, {"anything": 1}) == {"rest": {"anything": 1}, "ctx": None}
+
+
+def test_schema_describes_inline_toolparam():
+    def tool(limit: int = ToolParam("Max rows to return", required=False, default=7)) -> dict:
+        return {"limit": limit}
+
+    name = _bind_tool("test_schema_inline", tool)
+    params = registry.get(name).schema()["function"]["parameters"]
+    assert params["required"] == []
+    assert params["properties"]["limit"] == {"type": "integer", "description": "Max rows to return"}
+
+    def needs(key: str = ToolParam("Required key"), extra: int = 0) -> dict:
+        return {"key": key}
+
+    name = _bind_tool("test_schema_inline_required", needs)
+    params = registry.get(name).schema()["function"]["parameters"]
+    assert params["required"] == ["key"]  # the descriptor is a default, but the model must send it
+    assert params["properties"]["key"] == {"type": "string", "description": "Required key"}
+    assert params["properties"]["extra"] == {"type": "integer", "description": ""}

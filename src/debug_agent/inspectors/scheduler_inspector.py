@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 
 # ─── Registration ─────────────────────────────────────────────────────────────
@@ -158,9 +158,9 @@ def get_scheduled_jobs() -> dict:
 )
 def get_job_history(
     job_name: str = ToolParam("Name of the scheduled job"),
-    limit: int = ToolParam("Max history entries to return", required=False),
+    limit: int = ToolParam("Max history entries to return (default 50)", required=False, default=50),
 ) -> dict:
-    job = _scheduled_jobs.get(job_name)
+    job = _scheduled_jobs.get(str(job_name))
     if job is None:
         return {
             "error": f"No custom job registered for '{job_name}'",
@@ -169,8 +169,9 @@ def get_job_history(
         }
 
     history = job.get("history", [])
-    if limit:
-        history = history[-limit:]
+    n = positive_int(limit, 0)
+    if n:
+        history = history[-n:]
 
     return {
         "job_name": job_name,
@@ -206,10 +207,12 @@ def run_job(name: str) -> Any:
 @debug_tool(
     "run_scheduled_job_now",
     "Manually trigger a registered scheduled job and record its result",
+    mutating=True,
 )
 def run_scheduled_job_now(
     job_name: str = ToolParam("Name of the registered scheduled job to trigger"),
 ) -> dict:
+    job_name = str(job_name)
     job = _scheduled_jobs.get(job_name)
     if job is None:
         return {

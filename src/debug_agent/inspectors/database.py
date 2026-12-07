@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import warnings
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
@@ -27,7 +28,9 @@ def _find_sqlalchemy_engines() -> list:
             if attr_name.startswith("_"):
                 continue
             try:
-                obj = getattr(mod, attr_name)
+                with warnings.catch_warnings():  # introspection must not surface library deprecations
+                    warnings.simplefilter("ignore")
+                    obj = getattr(mod, attr_name)
                 if isinstance(obj, Engine) and id(obj) not in seen_ids:
                     seen_ids.add(id(obj))
                     engines.append(obj)

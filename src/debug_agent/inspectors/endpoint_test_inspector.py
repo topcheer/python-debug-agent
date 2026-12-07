@@ -12,6 +12,7 @@ Route coverage is computed against Flask/Django URL maps.
 from __future__ import annotations
 
 import ipaddress
+import warnings
 import json
 import time
 from typing import Any
@@ -230,7 +231,9 @@ def _get_registered_routes() -> list[dict[str, Any]]:
                     continue
                 for attr_name in dir(mod):
                     try:
-                        obj = getattr(mod, attr_name)
+                        with warnings.catch_warnings():  # introspection must not surface library deprecations
+                            warnings.simplefilter("ignore")
+                            obj = getattr(mod, attr_name)
                         if isinstance(obj, flask.Flask):
                             app = obj
                             break
@@ -275,7 +278,7 @@ def _get_registered_routes() -> list[dict[str, Any]]:
     "Send an HTTP request to the running app and return status, headers, body, and duration",
 )
 def test_endpoint(
-    method: str = ToolParam("HTTP method (GET, POST, PUT, DELETE, PATCH)"),
+    method: str = ToolParam("HTTP method (GET, POST, PUT, DELETE, PATCH). Default GET", required=False, default="GET"),
     path: str = ToolParam("Request path (e.g. '/api/health')"),
     headers: dict | None = None,
     body: Any = None,
@@ -284,14 +287,15 @@ def test_endpoint(
 ) -> dict:
     url = base_url if base_url is not None else _resolve_base_url()
     to = timeout if timeout else 10.0
+    path = str(path).strip() or "/"
     full_url = f"{url.rstrip('/')}/{path.lstrip('/')}"
 
     # Non-safe methods change state in the host app: read-only unless opted in.
-    method = method or "GET"
+    method = str(method or "GET").upper()
     if not is_safe_http_method(method) and not mutating_tools_allowed():
         return {
             "status": None,
-            "error": f"{method.upper()} {path} is {ERR_MUTATING_DISABLED}",
+            "error": f"{method} {path} is {ERR_MUTATING_DISABLED}",
             "url": full_url,
         }
 
@@ -313,6 +317,15 @@ def batch_test_endpoints(
     tests: list[dict] = ToolParam("List of test dicts: {method, path, headers, body, expect_status, expect_body_contains}"),
     base_url: str | None = None,
 ) -> dict:
+    if not isinstance(tests, list):
+        return {
+            "error": "tests must be a list of objects with at least a 'path' "
+                     "({method, path, headers, body, expect_status, expect_body_contains})",
+            "total": 0,
+            "passed": 0,
+            "failed": 0,
+            "results": [],
+        }
     url = base_url if base_url is not None else _resolve_base_url()
     allow_unsafe = mutating_tools_allowed()
     results: list[dict[str, Any]] = []
@@ -320,8 +333,20 @@ def batch_test_endpoints(
     failed = 0
 
     for test in tests:
-        method = test.get("method") or "GET"
-        path = test.get("path", "/")
+        if not isinstance(test, dict):
+            results.append({
+                "method": None,
+                "path": None,
+                "status": None,
+                "duration_ms": None,
+                "passed": False,
+                "assertions": None,
+                "error": "test entry must be an object with at least a 'path'",
+            })
+            failed += 1
+            continue
+        method = str(test.get("method") or "GET")
+        path = str(test.get("path") or "/")
         headers = test.get("headers")
         body = test.get("body")
         timeout = test.get("timeout", 10.0)
