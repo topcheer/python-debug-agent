@@ -22,6 +22,29 @@ An AI-powered runtime debugging agent that embeds directly into your Python web 
 
 > Uses `from __future__ import annotations` so `X | Y` union types work on Python 3.9+. Optional dependencies (Flask, SQLAlchemy, Redis, Celery) are not required at install time.
 
+## Add it with an AI coding agent
+
+Paste the prompt below into your coding agent (Claude Code, Codex, Cursor, ggcode, Copilot, ...).
+It is self-contained: the agent detects your framework, mounts the debug agent, keeps secrets in the
+environment, verifies the build and reports back.
+
+```text
+Integrate the Python debug agent (PyPI package debug-agent-py) into this repository. Full docs: https://github.com/topcheer/python-debug-agent#quick-start
+
+Steps:
+1. Detect the framework: Flask, FastAPI, Django, Starlette (or ASGI/WSGI).
+2. Install the latest release: pip install debug-agent-py (and add it to pyproject.toml / requirements).
+3. Mount the agent at /agent with the matching helper from debug_agent.middleware: Flask app.register_blueprint(create_flask_blueprint()); FastAPI app.include_router(create_fastapi_router()) (the router already carries the /agent prefix); Starlette app.mount('/agent', create_starlette_app()); Django extend urlpatterns with *create_django_urls().
+4. Recommended: wrap request handling with end = begin_request(method, path, client) from debug_agent.inspectors.http_tracker and call end(status) when the response finishes.
+5. Document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_API_KEY for reachable environments.
+Constraints:
+- Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
+- Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
+- The agent has no authentication by default; that is only acceptable on localhost. Document DEBUG_AGENT_API_KEY (required on the UI and every /agent/api/* route) and DEBUG_AGENT_ENABLED=false for any reachable environment and do not weaken either.
+- Leave DEBUG_AGENT_ALLOW_MUTATING_TOOLS off: troubleshooting stays read-only unless I opt in.
+Finish by running the project's build and tests, then report: the files you changed, the environment variables I must set (names only), and the chat UI URL.
+```
+
 ## Quick Start
 
 ### 1. Install
