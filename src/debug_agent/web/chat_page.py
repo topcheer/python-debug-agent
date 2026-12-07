@@ -381,9 +381,11 @@ function renderInline(text) {
   let t = text;
   t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
   t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  t = t.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  // __init__ / __main__ are identifiers in a debugging chat, not bold text
+  t = t.replace(/(?<![\w>])(__[A-Za-z0-9]+__)(?![\w<])/g, '<code>$1</code>');
+  t = t.replace(/(?<![\w>])__([^_]+)__(?!\w)/g, '<strong>$1</strong>');
   t = t.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
-  t = t.replace(/(?<!_)_([^_]+)_(?!_)/g, '<em>$1</em>');
+  t = t.replace(/(?<![\w>])_([^_]+)_(?!\w)/g, '<em>$1</em>');
   t = t.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   t = t.replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
   return t;

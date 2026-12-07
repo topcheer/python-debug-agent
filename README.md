@@ -53,9 +53,14 @@ Finish by running the project's build and tests, then report: the files you chan
 pip install debug-agent-py
 ```
 
+The package has no web-framework dependency: install the framework your
+application uses next to it (`flask`, `fastapi`, `starlette` or `django`, and
+`uvicorn` to serve the ASGI examples).
+
 ### 2. Integrate (Flask)
 
 ```python
+# app.py
 from flask import Flask
 from debug_agent.middleware import create_flask_blueprint
 
@@ -63,11 +68,18 @@ app = Flask(__name__)
 
 # Mounts the UI at /agent plus /agent/api/{chat,clear,health,tools}
 app.register_blueprint(create_flask_blueprint())
+
+if __name__ == "__main__":
+    app.run(port=8000)
 ```
+
+Run with `python app.py`. (Flask's default port is 5000; the line above selects
+8000 to match the URL in step 4.)
 
 Or with FastAPI:
 
 ```python
+# main.py
 from fastapi import FastAPI
 from debug_agent.middleware import create_fastapi_router
 
@@ -77,8 +89,33 @@ app = FastAPI()
 app.include_router(create_fastapi_router())
 ```
 
-Starlette and Django are supported the same way: `create_starlette_app()`
-(mount it under your base path) and `create_django_urls()` (extend `urlpatterns`).
+Run with `uvicorn main:app --port 8000`.
+
+`create_starlette_app()` returns an ASGI app rather than a router, so it is mounted:
+
+```python
+# main.py
+from starlette.applications import Starlette
+from starlette.routing import Mount
+from debug_agent.middleware import create_starlette_app
+
+app = Starlette(routes=[Mount("/agent", app=create_starlette_app())])
+```
+
+Run with `uvicorn main:app --port 8000` and open `/agent/` (with the trailing slash).
+
+Django extends `urlpatterns`; nothing else is needed (no `INSTALLED_APPS` or
+middleware entry). Add these two lines to the project's `config/urls.py`:
+
+```python
+# config/urls.py (existing file: add these two lines)
+from debug_agent.middleware import create_django_urls
+
+urlpatterns += create_django_urls()
+```
+
+Run with `python manage.py runserver`. With `DEBUG = False`, `ALLOWED_HOSTS`
+must list the host, as in any Django project.
 
 ### 3. Configure the LLM and access
 
@@ -111,7 +148,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
 - **117 diagnostic tools** across **40 inspectors** (113 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
-- Works with Flask, FastAPI, and Django
+- Works with Flask, FastAPI, Starlette and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
 ## Inspectors & Tools (117)
