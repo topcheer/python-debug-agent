@@ -1,12 +1,12 @@
 # Python Debug Agent
 
 [![debug-agent-py](https://img.shields.io/pypi/v/debug-agent-py.svg)](https://pypi.org/project/debug-agent-py/)
-![Tools](https://img.shields.io/badge/tools-117-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-40-green)
+![Tools](https://img.shields.io/badge/tools-119-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-41-green)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
 ![PyPI](https://img.shields.io/badge/PyPI-debug--agent--py-3776AB)
 
-An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, outbound HTTP client defaults, DNS, and more — **117 diagnostic tools across 40 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, outbound HTTP client defaults, DNS, metric history and trends, and more — **119 diagnostic tools across 41 inspectors**.
 
 ## Version Support
 
@@ -36,7 +36,7 @@ Steps:
 2. Install the latest release: pip install debug-agent-py (and add it to pyproject.toml / requirements).
 3. Mount the agent at /agent with the matching helper from debug_agent.middleware: Flask app.register_blueprint(create_flask_blueprint()); FastAPI app.include_router(create_fastapi_router()) (the router already carries the /agent prefix); Starlette app.mount('/agent', create_starlette_app()); Django extend urlpatterns with *create_django_urls().
 4. Recommended: wrap request handling with end = begin_request(method, path, client) from debug_agent.inspectors.http_tracker and call end(status) when the response finishes.
-5. Document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_API_KEY for reachable environments.
+5. Document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_API_KEY for reachable environments, DEBUG_AGENT_METRICS_INTERVAL_SECONDS (optional, flight recorder cadence; 0 disables it).
 Constraints:
 - Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
 - Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
@@ -147,11 +147,11 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **117 diagnostic tools** across **40 inspectors** (113 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **119 diagnostic tools** across **41 inspectors** (115 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Works with Flask, FastAPI, Starlette and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (117)
+## Inspectors & Tools (119)
 
 ### Memory Inspector
 | Tool | Description |
@@ -339,6 +339,36 @@ Answers "can a hung downstream hang this process forever?" by reading the standa
 | `get_registered_metrics` | List all registered metrics from prometheus_client |
 | `get_metric_value` | Get current value of a specific metric by name |
 
+### Metric History Inspector (Flight Recorder)
+Every other inspector reports the present; the flight recorder samples a fixed set of process metrics every `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` (default 10 s) from the moment the agent is mounted, keeps the last 720 samples (2 h at the default; `retention_minutes = interval * 720 / 60`) and serves them through two read-only tools, so the model can answer "is it growing", "when did it start" and "is it getting worse".
+
+| Tool | Description |
+|------|-------------|
+| `get_metric_trends` | Trend of every sampled metric over a window (default 10 minutes): current, min, max, average, change percent and trend (rising/falling at 10%, flat), most changed first; `unavailable_metrics` lists what this runtime cannot measure |
+| `get_metric_history` | Time series of one metric: points oldest first (averaged into `max_points` buckets, default 60, max 300) plus a summary with the same trend rule |
+
+The sampler only observes: one daemon thread, a fixed-size buffer, no child process, and a collector that raises has its sample dropped. Rates come from cumulative counters in the HTTP tracker (`record_request` / `begin_request`) and the error recorder, so they do not depend on the 500- and 50-entry ring buffers. If a tool is called before the agent was mounted, the recorder starts lazily with the environment interval.
+
+| Metric | Kind | Unit | Source on Python |
+|--------|------|------|------------------|
+| `rss_bytes` | gauge | bytes | `/proc/self/statm` on Linux; `psutil` when importable; elsewhere the peak resident set size (`getrusage` `ru_maxrss`, where /proc is absent); `null` if nothing is readable (the agent never installs psutil) |
+| `heap_used_bytes` | gauge | bytes | `tracemalloc.get_traced_memory()`; `null` unless the application called `tracemalloc.start()` |
+| `cpu_percent` | per_interval | percent_of_one_core | `time.process_time()` deltas (user+system); 100 = one full core, can exceed 100 |
+| `thread_count` | gauge | count | `threading.active_count()` (Python threads, the runtime's equivalent of OS threads) |
+| `open_fds` | gauge | count | `/proc/self/fd` on Linux; `psutil.Process.num_fds()` when importable; `/dev/fd` on macOS/BSD; `null` elsewhere |
+| `active_requests` | gauge | count | in-flight table of `begin_request`; 0 when nothing is wrapped |
+| `request_rate` | per_interval | per_second | cumulative `record_request` counter |
+| `request_latency_ms` | per_interval | ms | cumulative request duration / requests completed; `null` when none completed |
+| `response_5xx_rate` | per_interval | per_second | cumulative 5xx counter of the tracker |
+| `response_4xx_rate` | per_interval | per_second | cumulative 4xx counter of the tracker |
+| `error_rate` | per_interval | per_second | cumulative `capture_error` counter (not 5xx) |
+| `gc_pause_ms` | per_interval | ms | wall time inside `gc.callbacks` start/stop, all generations |
+| `gc_count` | gauge | count | collections in `gc.get_stats()` since the agent was mounted (cumulative) |
+| `gc_collected_objects` | per_interval | count | Python-specific: objects freed by the collector over the interval |
+| `involuntary_ctx_switches` | per_interval | per_second | Python-specific: `resource.getrusage()` preemptions; `null` on Windows |
+
+Gauges are measured at the sample time; `per_interval` values describe the interval that ended at the sample (the first sample has none). **Trend rule:** take the non-null values of the window in order, `k = n / 3` (integer division), and compare the mean of the first `k` with the mean of the last `k` (first and last value when `k` is 0). Both zero is `flat`; a zero start is `rising` with `change_percent: null`; otherwise `change_percent = (last - first) / abs(first) * 100`, `rising` at +10% or more, `falling` at -10% or less, else `flat`; no value is `unknown`. Both tools add notes (joined with `; `) when they apply: `only N sample(s) in the window: trends become meaningful after a few minutes`, `history covers only N s since the agent was mounted: start-up effects can dominate trends` (the oldest retained sample is younger than 120 s), and for `get_metric_history` only, `no value in the window: <description>`.
+
 ### FastAPI Inspector
 | Tool | Description |
 |------|-------------|
@@ -486,6 +516,7 @@ def check_redis():
 | `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped) |
 | `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond) |
 | `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
+| `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples for `get_metric_trends` / `get_metric_history`; `0` disables sampling, other values outside `1..3600` fall back to `10`; 720 samples are kept |
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `run_scheduled_job_now`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host, case-insensitive). Loopback is always allowed; everything else is rejected |
 

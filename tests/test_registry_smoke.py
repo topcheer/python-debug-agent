@@ -23,7 +23,7 @@ from debug_agent.tool_registry import registry, set_allow_mutating_tools
 
 # Every tool that is offered to the LLM with mutating tools off (default). Bumping this is
 # fine; dropping below it means the library lost tools.
-MIN_OFFERED_TOOLS = 112
+MIN_OFFERED_TOOLS = 114
 
 # Substrings that mark an error as raw exception text rather than a plain message.
 FORBIDDEN_ERROR_SUBSTRINGS = (

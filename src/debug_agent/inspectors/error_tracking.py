@@ -27,6 +27,10 @@ _buffer_lock = threading.Lock()
 _original_excepthook = sys.excepthook
 _installed = False
 
+# Cumulative count of every captured error (flight recorder error_rate). The ring
+# buffer above wraps at 50; this counter never does.
+_error_count_total = 0
+
 
 # ─── Capture helpers ──────────────────────────────────────────────────────────
 
@@ -38,6 +42,7 @@ def capture_error(
     request_path: str | None = None,
 ) -> None:
     """Append an exception to the ring buffer."""
+    global _error_count_total
     entry = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "epoch": time.time(),
@@ -48,6 +53,13 @@ def capture_error(
     }
     with _buffer_lock:
         _error_buffer.append(entry)
+        _error_count_total += 1
+
+
+def error_count_total() -> int:
+    """Cumulative number of errors captured since import (never reset)."""
+    with _buffer_lock:
+        return _error_count_total
 
 
 def _excepthook(exc_type, value, tb):  # noqa: A002  (tb shadows stdlib name)

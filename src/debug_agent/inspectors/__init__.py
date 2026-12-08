@@ -25,6 +25,7 @@ from debug_agent.inspectors import (  # noqa: F401
     locks_inspector,
     logging_inspector,
     memory,
+    metric_history,
     metrics_inspector,
     migration_inspector,
     modules,

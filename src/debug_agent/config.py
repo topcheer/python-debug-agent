@@ -8,6 +8,42 @@ from dataclasses import InitVar, dataclass, field
 _TRUE_VALUES = {"1", "t", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "f", "false", "no", "off"}
 
+# Flight recorder cadence (DEBUG_AGENT_METRICS_INTERVAL_SECONDS): 0 disables sampling,
+# anything else outside 1..3600 falls back to the default.
+DEFAULT_METRICS_INTERVAL_SECONDS = 10
+MAX_METRICS_INTERVAL_SECONDS = 3600
+METRICS_INTERVAL_ENV = "DEBUG_AGENT_METRICS_INTERVAL_SECONDS"
+
+
+def normalize_metrics_interval(seconds: int) -> int:
+    """Map a configured sampling interval onto a sane value.
+
+    ``0`` disables sampling (both flight-recorder tools then answer with an error
+    naming the variable); negative values and anything above 3600 fall back to
+    the default. Same contract as go-debug-agent's normalizeMetricsInterval.
+    """
+    if seconds == 0:
+        return 0
+    if seconds < 0 or seconds > MAX_METRICS_INTERVAL_SECONDS:
+        return DEFAULT_METRICS_INTERVAL_SECONDS
+    return seconds
+
+
+def metrics_interval_from_env() -> int:
+    """The normalised sampling interval from ``DEBUG_AGENT_METRICS_INTERVAL_SECONDS``.
+
+    Unset, malformed or out-of-range values fall back to the default; ``0`` is
+    honoured (sampling disabled).
+    """
+    raw = os.getenv(METRICS_INTERVAL_ENV)
+    if not raw:
+        return DEFAULT_METRICS_INTERVAL_SECONDS
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_METRICS_INTERVAL_SECONDS
+    return normalize_metrics_interval(value)
+
 
 def _env_int(key: str, default: int) -> int:
     """Read an integer env var; unset, malformed or negative values fall back to the default."""
@@ -110,6 +146,10 @@ class AgentConfig:
     # POST /api/chat requests per client IP per minute (0 = unlimited).
     rate_limit_per_minute: int = 60
 
+    # Seconds between flight-recorder samples (0 = sampling disabled; other
+    # values outside 1..3600 fall back to 10). 720 samples are kept.
+    metrics_interval_seconds: int = DEFAULT_METRICS_INTERVAL_SECONDS
+
     # Opt in to tools with side effects (trigger_gc, set_log_level, clear_cache
     # and non-GET/HEAD/OPTIONS requests through test_endpoint). Off by default:
     # troubleshooting is read-only.
@@ -132,6 +172,7 @@ class AgentConfig:
             max_history_messages=_env_int("DEBUG_AGENT_MAX_HISTORY", 100),
             max_body_bytes=_env_int("DEBUG_AGENT_MAX_BODY_BYTES", 1048576),
             rate_limit_per_minute=_env_int("DEBUG_AGENT_RATE_LIMIT", 60),
+            metrics_interval_seconds=metrics_interval_from_env(),
             allow_mutating_tools=_env_bool("DEBUG_AGENT_ALLOW_MUTATING_TOOLS", False),
             llm=LLMConfig(
                 base_url=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),

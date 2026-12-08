@@ -17,6 +17,7 @@ def test_defaults_match_the_contract():
     assert cfg.max_history_messages == 100
     assert cfg.max_body_bytes == 1048576
     assert cfg.rate_limit_per_minute == 60
+    assert cfg.metrics_interval_seconds == 10
 
 
 def test_from_env_reads_every_hardening_variable(monkeypatch):

@@ -19,6 +19,13 @@ _active_lock = threading.Lock()
 _active_by_id: dict[int, dict] = {}
 _active_seq = 0
 
+# Cumulative counters for the flight recorder (request_rate, request_latency_ms,
+# response_4xx_rate, response_5xx_rate). Unlike the 500-entry ring buffer they never
+# wrap, so rates stay correct under any load. Advanced by record_request only,
+# which the begin_request end() callback also goes through.
+_totals_lock = threading.Lock()
+_totals: dict[str, float] = {"count": 0, "duration_ms": 0.0, "status5xx": 0, "status4xx": 0}
+
 # Age beyond which an in-flight request counts as stuck (> 30 s).
 STUCK_REQUEST_MS = 30000.0
 TRACKING_HINT = "in-flight tracking needs handlers wrapped with debug_agent.inspectors.http_tracker.begin_request"
@@ -35,6 +42,38 @@ def record_request(method: str, path: str, status: int, duration_ms: float, clie
             "duration_ms": round(duration_ms, 2),
             "client": client,
         })
+    _count_request(status, duration_ms)
+
+
+def _count_request(status, duration_ms) -> None:
+    """Advance the cumulative totals (flight recorder); never raises."""
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        code = 0
+    try:
+        duration = float(duration_ms)
+    except (TypeError, ValueError):
+        duration = 0.0
+    with _totals_lock:
+        _totals["count"] += 1
+        _totals["duration_ms"] += duration
+        if 500 <= code < 600:
+            _totals["status5xx"] += 1
+        elif 400 <= code < 500:
+            _totals["status4xx"] += 1
+
+
+def http_totals() -> dict[str, float]:
+    """Snapshot of the cumulative request counters: count, duration_ms, status5xx, status4xx."""
+    with _totals_lock:
+        return dict(_totals)
+
+
+def active_request_count() -> int:
+    """Number of HTTP requests currently in flight (begin_request without end)."""
+    with _active_lock:
+        return len(_active_by_id)
 
 
 def _get_all() -> list[dict]:

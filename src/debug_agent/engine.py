@@ -97,6 +97,14 @@ class DebugEngine:
         registry.set_allow_mutating_tools(config.allow_mutating_tools)
         _warn_if_unauthenticated(config)
 
+        # Flight recorder: one metric sampler per process, started when the agent
+        # is mounted (every framework factory builds an engine). First start wins;
+        # interval 0 disables it. Imported lazily so the core stays decoupled from
+        # the inspectors package.
+        from debug_agent.inspectors import metric_history
+
+        metric_history.start_metric_sampler(config.metrics_interval_seconds)
+
         self.prompt_builder = SystemPromptBuilder(registry)
         self.system_prompt = self.prompt_builder.build()
         self.context_compressor = ContextCompressor(
