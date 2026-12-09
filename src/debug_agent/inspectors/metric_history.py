@@ -34,6 +34,7 @@ from debug_agent.config import (
     normalize_metrics_interval,
 )
 from debug_agent.inspectors import error_tracking, http_tracker
+from debug_agent.runtime_switch import is_enabled
 from debug_agent.tool_registry import ToolParam, debug_tool
 
 logger = logging.getLogger("debug_agent")
@@ -290,7 +291,13 @@ def sample_metrics() -> None:
 
     A collector that raises has its sample dropped: the recorder must never
     change how the host application fails.
+
+    The runtime gate comes first: no sample is taken while the agent is switched
+    off (``DEBUG_AGENT_RUNTIME_TOGGLE``). The retained history is kept and
+    sampling resumes when the gate opens.
     """
+    if not is_enabled():
+        return
     try:
         sample = _collect()
     except Exception:  # noqa: BLE001 - observation must never propagate into the host

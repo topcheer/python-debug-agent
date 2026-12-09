@@ -11,6 +11,9 @@ Endpoints:
     GET  /agent/api/tools — List available tools
 
 Production hardening (all driven by AgentConfig, same semantics as go-debug-agent):
+    - runtime_toggle       -> set_enabled() / a switch file can close the gate while the
+                             process runs; closed = every request answers 404, before
+                             CORS, auth, rate limiting and body limits.
     - enabled=false       -> nothing is mounted; every agent route answers 404.
     - api_key set         -> the UI and /api/* require the key (Bearer /
                              X-API-Key / ?api_key=), otherwise 401. With a key
@@ -38,6 +41,7 @@ from typing import Any, AsyncIterator, Callable, Generator, Mapping, Optional
 
 from debug_agent.config import AgentConfig
 from debug_agent.engine import ChatCallback, DebugEngine
+from debug_agent.runtime_switch import is_enabled, set_enabled  # noqa: F401 - set_enabled re-exported
 from debug_agent.web.chat_page import render as render_chat_page
 
 _logger = logging.getLogger(__name__)
@@ -226,6 +230,9 @@ class RateLimiter:
 class RequestGuard:
     """Framework-agnostic request hardening shared by every mount variant.
 
+    The runtime gate comes first in every mount helper (before this guard's
+    checks): a switched-off agent answers the framework's not-found response.
+
     Check order mirrors go-debug-agent: OPTIONS preflight (204, never needs
     auth) -> auth -> route; for the chat route: rate limit -> body limit and
     parse -> engine.
@@ -349,12 +356,16 @@ def create_fastapi_router(config: Optional[AgentConfig] = None):
     cors = guard.cors
 
     def denied(request: Request):
-        """Preflight (204) / auth (401) response, or None to proceed to the view.
+        """Closed-gate 404 / preflight (204) / auth (401) response, or None to proceed.
 
         Called first by every view: FastAPI does not short-circuit on a Response
         returned from a router-level dependency (it only merges its headers), so
         the guard must be applied explicitly.
         """
+        # The runtime gate comes first: a switched-off agent answers the plain
+        # framework 404 - no CORS headers, no auth challenge.
+        if not is_enabled():
+            return Response(status_code=404)
         # Preflight never requires auth: browsers send no custom headers here.
         if guard.is_preflight(request.method):
             return Response(status_code=204, headers=cors)
@@ -458,6 +469,11 @@ def create_starlette_app(config: Optional[AgentConfig] = None):
             self.guard = guard
 
         async def __call__(self, scope, receive, send):
+            # The runtime gate comes first: a switched-off agent answers a plain 404
+            # before CORS and auth, like a mount that is not there.
+            if scope["type"] == "http" and not is_enabled():
+                await Response(status_code=404)(scope, receive, send)
+                return
             if scope["type"] != "http":
                 await self.app(scope, receive, send)
                 return
@@ -538,7 +554,7 @@ def create_flask_blueprint(config: Optional[AgentConfig] = None):
     When ``config.enabled`` is false a blueprint without any route is returned,
     so registering it mounts nothing and the host application answers 404.
     """
-    from flask import Blueprint, Response, jsonify, request
+    from flask import Blueprint, Response, abort, jsonify, request
 
     cfg = config or AgentConfig.from_env()
     if not cfg.enabled:
@@ -555,6 +571,10 @@ def create_flask_blueprint(config: Optional[AgentConfig] = None):
 
     @bp.before_request
     def enforce_auth():
+        # The runtime gate comes first: abort(404) so the host application's own
+        # not-found handler answers, exactly as if nothing were mounted.
+        if not is_enabled():
+            abort(404)
         # Preflight never requires auth: browsers send no custom headers here.
         if guard.is_preflight(request.method):
             return "", 204
@@ -566,6 +586,10 @@ def create_flask_blueprint(config: Optional[AgentConfig] = None):
 
     @bp.after_request
     def add_cors_headers(response):
+        # Flask still runs after_request for the gate's 404: nothing of the agent
+        # (not even CORS headers) may show while the agent is switched off.
+        if not is_enabled():
+            return response
         for name, value in guard.cors.items():
             if name == "Vary" and "Vary" in response.headers:
                 response.headers["Vary"] = f"{response.headers['Vary']}, Origin"
@@ -654,6 +678,9 @@ def create_django_urls(config: Optional[AgentConfig] = None):
 
     def _preflight_or_auth(request):
         """Shared guard: returns the response to send, or None to continue."""
+        # The runtime gate comes first: a switched-off agent answers a plain 404.
+        if not is_enabled():
+            return HttpResponse(status=404)
         # Preflight never requires auth: browsers send no custom headers here.
         if guard.is_preflight(request.method):
             return _cors(HttpResponse(status=204))

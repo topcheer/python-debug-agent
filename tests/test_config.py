@@ -18,6 +18,29 @@ def test_defaults_match_the_contract():
     assert cfg.max_body_bytes == 1048576
     assert cfg.rate_limit_per_minute == 60
     assert cfg.metrics_interval_seconds == 10
+    assert (cfg.runtime_toggle, cfg.enabled_file) == (False, "")
+
+
+def test_runtime_switch_defaults_to_inert_and_reads_both_env_variables(monkeypatch):
+    # Without the opt-in nothing changes: the switch is inert and no file is polled.
+    monkeypatch.delenv("DEBUG_AGENT_RUNTIME_TOGGLE", raising=False)
+    monkeypatch.delenv("DEBUG_AGENT_ENABLED_FILE", raising=False)
+    assert AgentConfig.from_env().runtime_toggle is False
+
+    monkeypatch.setenv("DEBUG_AGENT_RUNTIME_TOGGLE", "true")
+    monkeypatch.setenv("DEBUG_AGENT_ENABLED_FILE", "/etc/myapp/debug-agent.enabled")
+    cfg = AgentConfig.from_env()
+    assert cfg.runtime_toggle is True
+    assert cfg.enabled_file == "/etc/myapp/debug-agent.enabled"
+
+    # The opt-in alone changes nothing while DEBUG_AGENT_ENABLED=false stays a hard-off.
+    monkeypatch.setenv("DEBUG_AGENT_ENABLED", "false")
+    assert AgentConfig.from_env().enabled is False
+
+    monkeypatch.setenv("DEBUG_AGENT_RUNTIME_TOGGLE", "maybe")  # unrecognised: the default
+    monkeypatch.setenv("DEBUG_AGENT_ENABLED_FILE", "")
+    cfg = AgentConfig.from_env()
+    assert (cfg.runtime_toggle, cfg.enabled_file) == (False, "")
 
 
 def test_from_env_reads_every_hardening_variable(monkeypatch):

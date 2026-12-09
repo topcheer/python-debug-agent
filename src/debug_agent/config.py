@@ -155,6 +155,17 @@ class AgentConfig:
     # troubleshooting is read-only.
     allow_mutating_tools: bool = False
 
+    # Opt in to switching the agent on and off while the process runs
+    # (DEBUG_AGENT_RUNTIME_TOGGLE): set_enabled() or a switch file can then close
+    # the process-wide gate. Without the opt-in the switch is inert and the
+    # agent behaves exactly as before; DEBUG_AGENT_ENABLED=false stays a hard-off.
+    runtime_toggle: bool = False
+
+    # Switch file (DEBUG_AGENT_ENABLED_FILE) polled once a second while
+    # runtime_toggle is on: content true/false, 1/0, yes/no, on/off,
+    # enabled/disabled. It decides the initial state too. Empty = no file polling.
+    enabled_file: str = ""
+
     llm: LLMConfig = field(default_factory=LLMConfig)
 
     def __post_init__(self, api_key: str):
@@ -174,6 +185,8 @@ class AgentConfig:
             rate_limit_per_minute=_env_int("DEBUG_AGENT_RATE_LIMIT", 60),
             metrics_interval_seconds=metrics_interval_from_env(),
             allow_mutating_tools=_env_bool("DEBUG_AGENT_ALLOW_MUTATING_TOOLS", False),
+            runtime_toggle=_env_bool("DEBUG_AGENT_RUNTIME_TOGGLE", False),
+            enabled_file=os.getenv("DEBUG_AGENT_ENABLED_FILE", ""),
             llm=LLMConfig(
                 base_url=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
                 api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", ""),

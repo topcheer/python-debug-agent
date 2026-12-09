@@ -16,11 +16,12 @@ from debug_agent.chat_session import ChatSession
 from debug_agent.system_prompt_builder import SystemPromptBuilder
 from debug_agent.context_compressor import ContextCompressor, CompressionResult
 from debug_agent.llm_client import LLMClient, StreamHandler
+from debug_agent.runtime_switch import is_enabled, set_enabled
 
 __all__ = [
     "AgentConfig", "debug_tool", "ToolParam", "registry", "DebugEngine", "ChatCallback",
     "ChatSession", "SystemPromptBuilder", "ContextCompressor", "CompressionResult",
-    "LLMClient", "StreamHandler", "setup", "__version__",
+    "LLMClient", "StreamHandler", "setup", "set_enabled", "is_enabled", "__version__",
 ]
 
 

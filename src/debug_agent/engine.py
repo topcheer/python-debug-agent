@@ -15,6 +15,7 @@ from debug_agent.chat_session import ChatSession
 from debug_agent.config import AgentConfig
 from debug_agent.context_compressor import ContextCompressor
 from debug_agent.llm_client import LLMClient, StreamHandler
+from debug_agent.runtime_switch import configure_runtime_switch
 from debug_agent.system_prompt_builder import SystemPromptBuilder
 from debug_agent.tool_registry import registry
 
@@ -103,6 +104,11 @@ class DebugEngine:
         # the inspectors package.
         from debug_agent.inspectors import metric_history
 
+        # The runtime switch is configured with the recorder (every framework
+        # factory builds an engine): a switch file that says "false" starts the
+        # agent closed, so the recorder's first sample is skipped, and every
+        # mount helper's gate reads the same process-wide state.
+        configure_runtime_switch(config)
         metric_history.start_metric_sampler(config.metrics_interval_seconds)
 
         self.prompt_builder = SystemPromptBuilder(registry)
