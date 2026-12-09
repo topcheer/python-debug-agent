@@ -36,12 +36,13 @@ Steps:
 2. Install the latest release: pip install debug-agent-py (and add it to pyproject.toml / requirements).
 3. Mount the agent at /agent with the matching helper from debug_agent.middleware: Flask app.register_blueprint(create_flask_blueprint()); FastAPI app.include_router(create_fastapi_router()) (the router already carries the /agent prefix); Starlette app.mount('/agent', create_starlette_app()); Django extend urlpatterns with *create_django_urls().
 4. Recommended: wrap request handling with end = begin_request(method, path, client) from debug_agent.inspectors.http_tracker and call end(status) when the response finishes.
-5. Document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_API_KEY for reachable environments, DEBUG_AGENT_METRICS_INTERVAL_SECONDS (optional, flight recorder cadence; 0 disables it).
+5. Document the environment variables without values: LLM_API_KEY (required), LLM_BASE_URL and LLM_MODEL (optional), DEBUG_AGENT_API_KEY for reachable environments, DEBUG_AGENT_METRICS_INTERVAL_SECONDS (optional, flight recorder cadence; 0 disables it), DEBUG_AGENT_RUNTIME_TOGGLE and DEBUG_AGENT_ENABLED_FILE (optional, the runtime on/off switch - only if I ask for it).
 Constraints:
 - Configuration comes from environment variables only. Never hard-code keys and never commit secrets.
 - Do not change application behaviour, existing routes or middleware order beyond mounting the agent.
 - The agent has no authentication by default; that is only acceptable on localhost. Document DEBUG_AGENT_API_KEY (required on the UI and every /agent/api/* route) and DEBUG_AGENT_ENABLED=false for any reachable environment and do not weaken either.
 - Leave DEBUG_AGENT_ALLOW_MUTATING_TOOLS off: troubleshooting stays read-only unless I opt in.
+- Leave the runtime switch alone unless I ask for it: DEBUG_AGENT_RUNTIME_TOGGLE opts into the switch (debug_agent.set_enabled(False) from the application, or a switch file at DEBUG_AGENT_ENABLED_FILE). The switch has no HTTP endpoint - do not add one.
 Finish by running the project's build and tests, then report: the files you changed, the environment variables I must set (names only), and the chat UI URL.
 ```
 
