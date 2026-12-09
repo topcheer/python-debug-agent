@@ -88,9 +88,11 @@ def configure_runtime_switch(cfg: AgentConfig) -> None:
     """
     global _toggleable, _open, _file, _last_content, _stop, _thread
     with _lock:
-        _open = True
         if _toggleable:
+            # Already configured: a later mount neither re-reads the file nor
+            # reopens a gate that was closed since.
             return
+        _open = True
         # enabled=false is a hard-off: nothing is created and no opt-in can undo it.
         _toggleable = bool(cfg.runtime_toggle) and bool(cfg.enabled)
         if not _toggleable or not cfg.enabled_file:

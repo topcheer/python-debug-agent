@@ -217,6 +217,46 @@ def test_switch_toggles_every_endpoint(mount, chat_calls):
     assert {(m, p): c.request(m, p)[0] for m, p, _ in agent_paths(name)} == before
 
 
+def test_second_mount_keeps_the_closed_gate(mount):
+    name, build = mount
+    first = build(make_config(runtime_toggle=True))
+    assert debug_agent.set_enabled(False) is True
+
+    # A second mount in the same process (another base path, a test, an app that
+    # mounts twice) must behave like the first configuration won.
+    second = build(make_config(runtime_toggle=True, base_path="/debug"))
+    assert debug_agent.is_enabled() is False
+    if name != "django":  # Django's test urlconf holds one mount at a time
+        assert second.request("GET", "/debug/api/health")[0] == 404
+    # Mounting again (a third engine) keeps the closed state as well.
+    first = build(make_config(runtime_toggle=True))
+    assert debug_agent.is_enabled() is False
+    assert first.request("GET", "/agent/api/health")[0] == 404
+    assert debug_agent.set_enabled(True) is True
+    assert first.request("GET", "/agent/api/health")[0] == 200
+
+
+def test_a_recreated_engine_keeps_the_closed_gate():
+    debug_agent.setup(make_config(runtime_toggle=True))
+    assert debug_agent.set_enabled(False) is True
+    debug_agent.setup(make_config(runtime_toggle=True))  # engine re-created (reload, second app)
+    assert debug_agent.is_enabled() is False
+
+
+def test_second_mount_does_not_reread_the_switch_file(tmp_path):
+    file = tmp_path / "enabled"
+    file.write_text("true\n")
+    _flask_client(make_config(runtime_toggle=True, enabled_file=str(file)))
+    assert debug_agent.is_enabled() is True
+
+    debug_agent.set_enabled(False)  # programmatic: sticks while the file content is unchanged
+    file.write_text("false\n")  # not yet polled
+    _fastapi_client(make_config(runtime_toggle=True, enabled_file=str(file)))
+    assert rs._thread is not None and rs._thread.is_alive()  # still the FIRST poller
+    assert debug_agent.is_enabled() is False  # a later mount neither re-reads the file nor starts a second poller
+    assert [t.name for t in threading.enumerate() if t.name == rs.SWITCH_THREAD_NAME] == [rs.SWITCH_THREAD_NAME]
+
+
 def test_set_enabled_reports_applied_even_when_the_state_does_not_change(switch):
     switch._reset_runtime_switch(True)
     assert debug_agent.set_enabled(True) is True   # already open: applied, nothing to do
