@@ -12,10 +12,10 @@ Route coverage is computed against Flask/Django URL maps.
 from __future__ import annotations
 
 import ipaddress
-import math
-import warnings
 import json
+import math
 import time
+import warnings
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -26,7 +26,6 @@ from debug_agent.tool_registry import (
     is_safe_http_method,
     mutating_tools_allowed,
 )
-
 
 # ─── Target validation (SSRF guard) ──────────────────────────────────────────
 
@@ -114,7 +113,7 @@ def _decode_response_body(raw: bytes, truncated: bool) -> Any:
         return raw.decode("utf-8", errors="replace") + f"\n... (truncated at {MAX_RESPONSE_BYTES} bytes)"
     try:
         return json.loads(raw)
-    except Exception:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return raw.decode("utf-8", errors="replace")
 
 
@@ -156,23 +155,24 @@ def _make_request(
 
         start = time.time()
         try:
-            with httpx.Client(follow_redirects=False) as client:
-                with client.stream(method.upper(), url, **kwargs) as resp:
-                    chunks: list[bytes] = []
-                    read_bytes = 0
-                    truncated = False
-                    for chunk in resp.iter_bytes():
-                        remaining = MAX_RESPONSE_BYTES - read_bytes
-                        if len(chunk) > remaining:
-                            chunks.append(chunk[:remaining])
-                            truncated = True
-                            break
-                        chunks.append(chunk)
-                        read_bytes += len(chunk)
-                    elapsed_ms = round((time.time() - start) * 1000, 2)
-                    resp_headers = dict(resp.headers)
-                    resp_status = resp.status_code
-                    resp_url = str(resp.url)
+            with httpx.Client(follow_redirects=False) as client, client.stream(
+                method.upper(), url, **kwargs
+            ) as resp:
+                chunks: list[bytes] = []
+                read_bytes = 0
+                truncated = False
+                for chunk in resp.iter_bytes():
+                    remaining = MAX_RESPONSE_BYTES - read_bytes
+                    if len(chunk) > remaining:
+                        chunks.append(chunk[:remaining])
+                        truncated = True
+                        break
+                    chunks.append(chunk)
+                    read_bytes += len(chunk)
+                elapsed_ms = round((time.time() - start) * 1000, 2)
+                resp_headers = dict(resp.headers)
+                resp_status = resp.status_code
+                resp_url = str(resp.url)
         except httpx.HTTPError as exc:
             elapsed_ms = round((time.time() - start) * 1000, 2)
             detail = str(exc) or type(exc).__name__
