@@ -12,6 +12,7 @@ Route coverage is computed against Flask/Django URL maps.
 from __future__ import annotations
 
 import ipaddress
+import math
 import warnings
 import json
 import time
@@ -40,6 +41,12 @@ ERR_TARGET_REJECTED = (
     + " are allowed"
 )
 
+# Response body read cap (prevents unbounded buffering of huge or streaming
+# responses) and timeout bounds (prevents None / <= 0 / runaway timeouts).
+MAX_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
+DEFAULT_TIMEOUT = 10.0
+MAX_TIMEOUT = 30.0
+
 
 def _is_loopback_host(host: str) -> bool:
     if host == "localhost":
@@ -60,11 +67,13 @@ def _allowed_hosts() -> set[str]:
 def _validate_target(base_url: str) -> dict[str, Any] | None:
     """Refuse endpoints that are neither http(s) loopback nor explicitly allowed.
 
-    ``base_url`` is caller-supplied (the LLM fills it in), so without this check
-    the tool is a server-side request forgery primitive against cloud metadata
-    services and internal hosts. Returns an error dict to hand back to the
-    caller, or None when the target is acceptable.
+    Both ``base_url`` and the final joined URL are caller-supplied (the LLM
+    fills them in), so without this check the tool is a server-side request
+    forgery primitive against cloud metadata services and internal hosts.
+    Returns an error dict to hand back to the caller, or None when acceptable.
     """
+    if not isinstance(base_url, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in base_url):
+        return {"status": None, "error": ERR_TARGET_REJECTED, "url": str(base_url)}
     try:
         parts = urlsplit(base_url)
         scheme = parts.scheme.lower()
@@ -87,6 +96,28 @@ def _validate_target(base_url: str) -> dict[str, Any] | None:
     }
 
 
+def _normalize_timeout(timeout: Any) -> float:
+    """Normalise caller-supplied timeout to a bounded positive float."""
+    if timeout is None or isinstance(timeout, bool):
+        return DEFAULT_TIMEOUT
+    try:
+        value = float(timeout)
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT
+    if not math.isfinite(value) or value <= 0:
+        return DEFAULT_TIMEOUT
+    return min(value, MAX_TIMEOUT)
+
+
+def _decode_response_body(raw: bytes, truncated: bool) -> Any:
+    if truncated:
+        return raw.decode("utf-8", errors="replace") + f"\n... (truncated at {MAX_RESPONSE_BYTES} bytes)"
+    try:
+        return json.loads(raw)
+    except Exception:
+        return raw.decode("utf-8", errors="replace")
+
+
 # ─── HTTP backend ──────────────────────────────────────────────────────────────
 
 
@@ -96,44 +127,71 @@ def _make_request(
     path: str,
     headers: dict[str, str] | None = None,
     body: Any = None,
-    timeout: float = 10.0,
+    timeout: float | None = DEFAULT_TIMEOUT,
 ) -> dict[str, Any]:
     """Send an HTTP request and return a normalised response dict."""
     # Guards both backends (httpx and the urllib fallback) and therefore both
-    # tools: nothing is sent until the target has passed validation.
+    # tools: nothing is sent until both base_url and the final joined URL pass
+    # validation.
     rejected = _validate_target(base_url)
     if rejected is not None:
         return rejected
 
-    url = base_url.rstrip("/") + "/" + path.lstrip("/")
+    url = base_url.rstrip("/") + "/" + str(path).lstrip("/")
+    rejected = _validate_target(url)
+    if rejected is not None:
+        return rejected
+
+    effective_timeout = _normalize_timeout(timeout)
 
     # Prefer httpx if available
     try:
         import httpx  # type: ignore
 
-        kwargs: dict[str, Any] = {"timeout": timeout}
+        kwargs: dict[str, Any] = {"timeout": effective_timeout}
         if body is not None:
             kwargs["json"] = body
         if headers:
             kwargs["headers"] = headers
 
         start = time.time()
-        with httpx.Client() as client:
-            resp = client.request(method.upper(), url, **kwargs)
-        elapsed_ms = round((time.time() - start) * 1000, 2)
-
-        resp_headers = dict(resp.headers)
         try:
-            resp_body = resp.json()
-        except Exception:
-            resp_body = resp.text
+            with httpx.Client(follow_redirects=False) as client:
+                with client.stream(method.upper(), url, **kwargs) as resp:
+                    chunks: list[bytes] = []
+                    read_bytes = 0
+                    truncated = False
+                    for chunk in resp.iter_bytes():
+                        remaining = MAX_RESPONSE_BYTES - read_bytes
+                        if len(chunk) > remaining:
+                            chunks.append(chunk[:remaining])
+                            truncated = True
+                            break
+                        chunks.append(chunk)
+                        read_bytes += len(chunk)
+                    elapsed_ms = round((time.time() - start) * 1000, 2)
+                    resp_headers = dict(resp.headers)
+                    resp_status = resp.status_code
+                    resp_url = str(resp.url)
+        except httpx.HTTPError as exc:
+            elapsed_ms = round((time.time() - start) * 1000, 2)
+            detail = str(exc) or type(exc).__name__
+            return {
+                "status": None,
+                "error": f"HTTP request failed: {detail}",
+                "duration_ms": elapsed_ms,
+                "url": url,
+            }
+
+        raw = b"".join(chunks)
+        resp_body = _decode_response_body(raw, truncated)
 
         return {
-            "status": resp.status_code,
+            "status": resp_status,
             "headers": resp_headers,
             "body": resp_body,
             "duration_ms": elapsed_ms,
-            "url": str(resp.url),
+            "url": resp_url,
         }
     except ImportError:
         pass
@@ -161,14 +219,14 @@ def _make_request(
 
     start = time.time()
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=effective_timeout) as resp:
             elapsed_ms = round((time.time() - start) * 1000, 2)
-            raw = resp.read()
+            raw = resp.read(MAX_RESPONSE_BYTES + 1)
+            truncated = len(raw) > MAX_RESPONSE_BYTES
+            if truncated:
+                raw = raw[:MAX_RESPONSE_BYTES]
             resp_headers = dict(resp.headers)
-            try:
-                resp_body = json.loads(raw)
-            except Exception:
-                resp_body = raw.decode("utf-8", errors="replace")
+            resp_body = _decode_response_body(raw, truncated)
             return {
                 "status": resp.status,
                 "headers": resp_headers,
@@ -178,12 +236,12 @@ def _make_request(
             }
     except urllib.error.HTTPError as exc:
         elapsed_ms = round((time.time() - start) * 1000, 2)
-        raw = exc.read()
+        raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        truncated = len(raw) > MAX_RESPONSE_BYTES
+        if truncated:
+            raw = raw[:MAX_RESPONSE_BYTES]
         resp_headers = dict(exc.headers) if exc.headers else {}
-        try:
-            resp_body = json.loads(raw)
-        except Exception:
-            resp_body = raw.decode("utf-8", errors="replace")
+        resp_body = _decode_response_body(raw, truncated)
         return {
             "status": exc.code,
             "headers": resp_headers,
@@ -286,7 +344,7 @@ def test_endpoint(
     timeout: float = 0.0,
 ) -> dict:
     url = base_url if base_url is not None else _resolve_base_url()
-    to = timeout if timeout else 10.0
+    to = _normalize_timeout(timeout)
     path = str(path).strip() or "/"
     full_url = f"{url.rstrip('/')}/{path.lstrip('/')}"
 
@@ -349,7 +407,7 @@ def batch_test_endpoints(
         path = str(test.get("path") or "/")
         headers = test.get("headers")
         body = test.get("body")
-        timeout = test.get("timeout", 10.0)
+        timeout = _normalize_timeout(test.get("timeout", DEFAULT_TIMEOUT))
 
         # Non-safe methods change state in the host app: read-only unless opted
         # in. Only this entry is refused; the remaining entries continue.

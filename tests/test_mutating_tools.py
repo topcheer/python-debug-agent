@@ -387,6 +387,195 @@ def test_urllib_fallback_does_not_follow_redirects_off_box(monkeypatch):
     assert result["status"] == 302
 
 
+def test_endpoint_relative_userinfo_path_stays_on_loopback(local_server):
+    """Paths like 'x@evil.com/' must resolve against the loopback host, never evil.com."""
+    for path in ("x@evil.com/", "@evil.com/", "//evil.com/"):
+        result = registry.execute("test_endpoint", {"method": "GET", "path": path, "base_url": local_server})
+        assert "error" not in result, result
+        assert result["status"] == 200
+    batch = registry.execute("batch_test_endpoints", {
+        "base_url": local_server,
+        "tests": [{"path": "x@evil.com/"}, {"path": "@evil.com/"}, {"path": "//evil.com/"}],
+    })
+    assert (batch["passed"], batch["failed"]) == (3, 0)
+    assert _Handler.hits[-3:] == [("GET", "/x@evil.com/"), ("GET", "/@evil.com/"), ("GET", "/evil.com/")]
+
+
+@pytest.mark.parametrize(
+    ("base_url", "path"),
+    [
+        ("http://127.0.0.1:8000\n", "/ok"),
+        ("http://127.0.0.1:8000\t", "/ok"),
+        ("http://127.0.0.1:8000", "/ok\r\nHost: evil.com"),
+        ("http://127.0.0.1:8000", "/ok\tbad"),
+    ],
+)
+def test_endpoint_rejects_control_chars_in_final_url(monkeypatch, base_url, path):
+    """Final joined URL containing ASCII control characters must be rejected before any network I/O."""
+    _no_network(monkeypatch)
+    result = registry.execute("test_endpoint", {"method": "GET", "path": path, "base_url": base_url})
+    assert result["status"] is None
+    assert "endpoint target rejected" in result["error"]
+    batch = registry.execute("batch_test_endpoints", {"base_url": base_url, "tests": [{"path": path}]})
+    assert batch["failed"] == 1
+    assert "endpoint target rejected" in batch["results"][0]["error"]
+
+
+def test_endpoint_does_not_follow_redirects_httpx_and_urllib(monkeypatch):
+    """Neither httpx nor urllib follows a 302 redirect from loopback to an unvalidated host."""
+    import builtins
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        # httpx path
+        res = registry.execute("test_endpoint", {"method": "GET", "path": "/redir", "base_url": base_url})
+        assert res["status"] == 302
+        assert res["headers"].get("location", res["headers"].get("Location")) == "http://169.254.169.254/latest/meta-data"
+
+        batch = registry.execute("batch_test_endpoints", {"base_url": base_url, "tests": [{"path": "/redir", "expect_status": 302}]})
+        assert (batch["passed"], batch["failed"]) == (1, 0)
+
+        # urllib fallback path
+        real_import = builtins.__import__
+
+        def no_httpx(name, *args, **kwargs):
+            if name == "httpx":
+                raise ImportError("httpx removed for this test")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", no_httpx)
+        res_urllib = registry.execute("test_endpoint", {"method": "GET", "path": "/redir", "base_url": base_url})
+        assert res_urllib["status"] == 302
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_endpoint_caps_response_body_size(monkeypatch):
+    """Large responses must be bounded when reading from both httpx and urllib."""
+    import builtins
+
+    payload_size = 2 * 1024 * 1024  # 2 MiB
+
+    class _LargeBodyHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(payload_size))
+            self.end_headers()
+            chunk = b"A" * 65536
+            remaining = payload_size
+            try:
+                while remaining > 0:
+                    self.wfile.write(chunk[: min(len(chunk), remaining)])
+                    remaining -= min(len(chunk), remaining)
+            except OSError:
+                pass  # client closed early after hitting the read cap
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _LargeBodyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        # httpx path
+        res = registry.execute("test_endpoint", {"method": "GET", "path": "/big", "base_url": base_url})
+        assert res["status"] == 200
+        assert isinstance(res["body"], str)
+        assert len(res["body"]) < payload_size
+        assert "truncated" in res["body"]
+
+        # urllib fallback path
+        real_import = builtins.__import__
+
+        def no_httpx(name, *args, **kwargs):
+            if name == "httpx":
+                raise ImportError("httpx removed for this test")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", no_httpx)
+        res_urllib = registry.execute("test_endpoint", {"method": "GET", "path": "/big", "base_url": base_url})
+        assert res_urllib["status"] == 200
+        assert isinstance(res_urllib["body"], str)
+        assert len(res_urllib["body"]) < payload_size
+        assert "truncated" in res_urllib["body"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_endpoint_timeout_normalised_and_clamped(monkeypatch, local_server):
+    """Timeout cannot be disabled via None/0/negative or set above the safe upper bound."""
+    httpx = pytest.importorskip("httpx")
+    seen_timeouts: list = []
+    orig_build = httpx.Client.build_request
+
+    def spy_build(self, *args, **kwargs):
+        req = orig_build(self, *args, **kwargs)
+        seen_timeouts.append(kwargs.get("timeout", self.timeout))
+        return req
+
+    monkeypatch.setattr(httpx.Client, "build_request", spy_build)
+
+    # Negative timeout falls back to default (does not crash with ValueError)
+    res_neg = registry.execute("test_endpoint", {"method": "GET", "path": "/x", "base_url": local_server, "timeout": -5})
+    assert res_neg["status"] == 200
+
+    # Huge timeout is clamped to a bounded maximum
+    res_huge = registry.execute("test_endpoint", {"method": "GET", "path": "/x", "base_url": local_server, "timeout": 999999})
+    assert res_huge["status"] == 200
+
+    # Batch entry with timeout=None or huge timeout is also normalised and clamped
+    batch = registry.execute("batch_test_endpoints", {
+        "base_url": local_server,
+        "tests": [{"path": "/x", "timeout": None}, {"path": "/x", "timeout": 999999}],
+    })
+    assert (batch["passed"], batch["failed"]) == (2, 0)
+
+    assert len(seen_timeouts) == 4
+    for t in seen_timeouts:
+        assert t is not None
+        val = t.read if hasattr(t, "read") else t
+        assert val is not None and 0 < val <= 30.0
+
+
+def test_batch_endpoint_handles_connection_error_gracefully():
+    """A connection error on one entry must produce a failed entry, not abort the batch."""
+    import socket
+
+    # Allocate and immediately close an ephemeral loopback port so connection is refused.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    unused_port = sock.getsockname()[1]
+    sock.close()
+
+    batch = registry.execute("batch_test_endpoints", {
+        "base_url": f"http://127.0.0.1:{unused_port}",
+        "tests": [{"path": "/a"}, {"path": "/b"}],
+    })
+    assert batch["total"] == 2
+    assert (batch["passed"], batch["failed"]) == (0, 2)
+    assert len(batch["results"]) == 2
+    for entry in batch["results"]:
+        assert entry["passed"] is False
+        assert entry["status"] is None
+        assert entry["error"]
+
+
 # ---------- startup warning ----------
 
 def _warnings(caplog) -> list[str]:

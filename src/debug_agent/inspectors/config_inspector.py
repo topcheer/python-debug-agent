@@ -56,8 +56,42 @@ def _mask(key: str, value: Any) -> Any:
     return value
 
 
+def _mask_value(value: Any) -> tuple[Any, int]:
+    """Recursively mask sensitive keys inside nested dicts and lists."""
+    if isinstance(value, dict):
+        masked_dict: dict[str, Any] = {}
+        count = 0
+        for k, v in value.items():
+            if _is_sensitive(k):
+                masked_dict[k] = "***"
+                count += 1
+            else:
+                mv, sub_count = _mask_value(v)
+                masked_dict[k] = mv
+                count += sub_count
+        return masked_dict, count
+    if isinstance(value, list):
+        masked_list: list[Any] = []
+        count = 0
+        for item in value:
+            mv, sub_count = _mask_value(item)
+            masked_list.append(mv)
+            count += sub_count
+        return masked_list, count
+    if isinstance(value, tuple):
+        masked_items: list[Any] = []
+        count = 0
+        for item in value:
+            mv, sub_count = _mask_value(item)
+            masked_items.append(mv)
+            count += sub_count
+        return tuple(masked_items), count
+    return value, 0
+
+
 def _mask_config(config: dict[str, Any]) -> dict[str, Any]:
-    return {k: _mask(k, v) for k, v in config.items()}
+    masked, _ = _mask_value(config)
+    return masked
 
 
 # ─── Tools ────────────────────────────────────────────────────────────────────
@@ -76,15 +110,11 @@ def get_config_snapshot() -> dict:
         }
 
     snapshot: dict[str, Any] = {}
-    for name, config in _registered_configs.items():
-        snapshot[name] = _mask_config(config)
-
-    # Count how many values were masked for transparency.
     masked_total = 0
-    for config in _registered_configs.values():
-        for key in config:
-            if _is_sensitive(key):
-                masked_total += 1
+    for name, config in _registered_configs.items():
+        masked_cfg, count = _mask_value(config)
+        snapshot[name] = masked_cfg
+        masked_total += count
 
     return {
         "count": len(snapshot),
