@@ -115,28 +115,29 @@ CATEGORY_MAP = {
 
 
 class SystemPromptBuilder:
-    """Builds system prompt dynamically from registered tools."""
+    """Builds a compact, cached system prompt from registered tool categories."""
 
-    def __init__(self, tool_registry=registry):
+    def __init__(self, tool_registry=registry) -> None:
         self.registry = tool_registry
+        self._cached_version: int | None = None
+        self._cached_prompt: str | None = None
 
     def build(self) -> str:
-        categories = self._categorize_tools()
+        version = getattr(self.registry, "version", None)
+        if version is not None and self._cached_prompt is not None and self._cached_version == version:
+            return self._cached_prompt
+
+        categories = sorted(self._collect_categories())
 
         sb = "You are an expert Python runtime debugging assistant.\n"
         sb += "You are running INSIDE the developer's Python application and have direct access\n"
         sb += "to its runtime state through diagnostic tools.\n\n"
         sb += "## Your Capabilities\n"
-        sb += "You can call tools to inspect the live application. Here are ALL available tools,\n"
-        sb += "grouped by category:\n\n"
-
-        for category in sorted(categories.keys()):
-            tools = categories[category]
-            sb += f"**{category}**\n"
-            for tool in tools:
-                sb += f"- `{tool['name']}`: {self._truncate(tool['description'])}\n"
-            sb += "\n"
-
+        sb += "Diagnostic tools are provided in the tool definitions for inspecting the live\n"
+        sb += "application across the following categories:\n"
+        if categories:
+            sb += ", ".join(categories) + ".\n"
+        sb += "\n"
         sb += "## Workflow\n"
         sb += "1. Understand the developer's problem description\n"
         sb += "2. Proactively call the most relevant tools to gather diagnostic data\n"
@@ -149,19 +150,16 @@ class SystemPromptBuilder:
         sb += "- When you find a problem, explain the root cause and give concrete fix suggestions\n"
         sb += "- You can call multiple tools in parallel if they are independent\n"
 
+        if version is not None:
+            self._cached_version = version
+            self._cached_prompt = sb
         return sb
 
-    def _categorize_tools(self) -> dict[str, list[dict]]:
-        categories: dict[str, list[dict]] = {}
-        for schema in self.registry.all_schemas():
-            fn = schema["function"]
-            name = fn["name"]
-            desc = fn["description"]
-            category = self._extract_category(name)
-            if category not in categories:
-                categories[category] = []
-            categories[category].append({"name": name, "description": desc})
-        return categories
+    def _collect_categories(self) -> set[str]:
+        return {
+            self._extract_category(schema["function"]["name"])
+            for schema in self.registry.all_schemas()
+        }
 
     def _extract_category(self, tool_name: str) -> str:
         name_lower = tool_name.lower()
@@ -169,11 +167,3 @@ class SystemPromptBuilder:
             if keyword in name_lower:
                 return category
         return "Other Tools"
-
-    def _truncate(self, desc: str) -> str:
-        if not desc:
-            return ""
-        period = desc.find(".")
-        if 0 < period < 150:
-            return desc[: period + 1]
-        return desc[:120] + "..." if len(desc) > 120 else desc

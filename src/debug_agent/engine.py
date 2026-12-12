@@ -112,10 +112,15 @@ class DebugEngine:
         metric_history.start_metric_sampler(config.metrics_interval_seconds)
 
         self.prompt_builder = SystemPromptBuilder(registry)
-        self.system_prompt = self.prompt_builder.build()
+        self.prompt_builder.build()  # warm cached prompt
         self.context_compressor = ContextCompressor(
             self.llm, config.llm.model, config.llm.temperature, config.llm.context_window_tokens,
         )
+
+    @property
+    def system_prompt(self) -> str:
+        """Cached system prompt (automatically refreshes when the registry changes)."""
+        return self.prompt_builder.build()
 
     def chat(self, message: str, session_id: str = "default", callback: ChatCallback | None = None):
         """Process a user message with streaming via callback."""
@@ -170,6 +175,8 @@ class DebugEngine:
 
     def _run_tool_loop(self, session: ChatSession, cb: ChatCallback):
         max_rounds = self.config.llm.max_tool_rounds
+        system_prompt = self.system_prompt
+        tool_schemas = self.tools.all_schemas()
 
         for round_num in range(max_rounds):
             # Context compression check
@@ -182,8 +189,7 @@ class DebugEngine:
                     )
                     cb.on_context_compressed(result.original_tokens, result.compressed_tokens, result.removed_rounds)
 
-            messages = [{"role": "system", "content": self.system_prompt}] + session.messages
-            tool_schemas = self.tools.all_schemas()
+            messages = [{"role": "system", "content": system_prompt}] + session.messages
 
             handler = _EngineStreamHandler(cb)
             self.llm.chat_stream_raw(messages, tool_schemas, "auto", handler)
@@ -205,7 +211,7 @@ class DebugEngine:
                             "actionable recommendations."
                         ),
                     })
-                    messages = [{"role": "system", "content": self.system_prompt}] + session.messages
+                    messages = [{"role": "system", "content": system_prompt}] + session.messages
                     summarize_handler = _EngineStreamHandler(cb)
                     self.llm.chat_stream_raw(messages, [], "none", summarize_handler)
                     session.add_message({"role": "assistant", "content": summarize_handler.content})
@@ -243,7 +249,7 @@ class DebugEngine:
                 })
 
         # Max rounds - force final summary
-        final_messages = [{"role": "system", "content": self.system_prompt}] + session.messages
+        final_messages = [{"role": "system", "content": system_prompt}] + session.messages
         final_messages.append({
             "role": "system",
             "content": (

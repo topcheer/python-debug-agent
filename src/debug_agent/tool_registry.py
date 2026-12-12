@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect as pyinspect
 import json
+import threading
 import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, get_type_hints
@@ -29,9 +30,13 @@ class ToolDefinition:
     # LLM (and /api/tools) and refused by ToolRegistry.execute unless
     # DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true. Same semantics as go-debug-agent.
     mutating: bool = False
+    _cached_schema: dict | None = field(default=None, init=False, repr=False, compare=False)
 
-    def schema(self) -> dict:
-        """Generate OpenAI function-calling schema."""
+    def __post_init__(self) -> None:
+        self._cached_schema = self._build_schema()
+
+    def _build_schema(self) -> dict:
+        """Build OpenAI function-calling schema once from function type hints and signature."""
         hints = get_type_hints(self.func)
         sig = pyinspect.signature(self.func)
         properties = {}
@@ -68,6 +73,12 @@ class ToolDefinition:
                 },
             },
         }
+
+    def schema(self) -> dict:
+        """Return cached OpenAI function-calling schema."""
+        if self._cached_schema is None:
+            self._cached_schema = self._build_schema()
+        return self._cached_schema
 
     def execute(self, **kwargs) -> Any:
         """Call the underlying function."""
@@ -168,12 +179,27 @@ def is_safe_http_method(method: Any) -> bool:
 class ToolRegistry:
     """Global registry for debug tools."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._tools: dict[str, ToolDefinition] = {}
         self._allow_mutating = False
+        self._lock = threading.RLock()
+        self._version = 0
+        self._schemas_cache: dict[bool, list[dict]] = {}
+
+    @property
+    def version(self) -> int:
+        """Monotonic counter incremented whenever registered tools or visibility change."""
+        return self._version
+
+    def _invalidate_cache(self) -> None:
+        self._version += 1
+        self._schemas_cache.clear()
 
     def register(self, tool: ToolDefinition):
-        self._tools[tool.name] = tool
+        tool.schema()  # ensure schema is precomputed at registration time
+        with self._lock:
+            self._tools[tool.name] = tool
+            self._invalidate_cache()
 
     def get(self, name: str) -> ToolDefinition | None:
         return self._tools.get(name)
@@ -182,25 +208,39 @@ class ToolRegistry:
 
     def set_allow_mutating_tools(self, allowed: bool):
         """Toggle mutating tools (mirrors AgentConfig.allow_mutating_tools)."""
-        self._allow_mutating = bool(allowed)
+        new_allowed = bool(allowed)
+        with self._lock:
+            if new_allowed != self._allow_mutating:
+                self._allow_mutating = new_allowed
+                self._invalidate_cache()
 
     def mutating_tools_allowed(self) -> bool:
         """Report whether mutating tools are currently enabled."""
         return self._allow_mutating
 
     def mutating_names(self) -> list[str]:
-        """Names of every registered mutating tool, regardless of the gate."""
-        return [name for name, t in self._tools.items() if t.mutating]
+        """Names of every registered mutating tool, sorted by name, regardless of the gate."""
+        with self._lock:
+            return [name for name in sorted(self._tools) if self._tools[name].mutating]
 
     def all_schemas(self, *, include_disabled: bool = False) -> list[dict]:
-        """Schemas for all tools the LLM may call: mutating tools are omitted
-        while they are disabled (``include_disabled`` lists everything)."""
-        allowed = self._allow_mutating
-        return [
-            t.schema()
-            for t in self._tools.values()
-            if include_disabled or allowed or not t.mutating
-        ]
+        """Schemas for all tools the LLM may call, sorted by tool name.
+
+        Mutating tools are omitted while they are disabled (``include_disabled``
+        lists everything). Results are cached until the registry changes.
+        """
+        with self._lock:
+            cached = self._schemas_cache.get(include_disabled)
+            if cached is not None:
+                return cached
+            allowed = self._allow_mutating
+            result = [
+                self._tools[name].schema()
+                for name in sorted(self._tools)
+                if include_disabled or allowed or not self._tools[name].mutating
+            ]
+            self._schemas_cache[include_disabled] = result
+            return result
 
     def execute(self, name: str, args: dict) -> Any:
         tool = self._tools.get(name)
@@ -220,8 +260,9 @@ class ToolRegistry:
             return {"error": str(e)}
 
     def names(self) -> list[str]:
-        """All registered tool names (read-only and mutating alike)."""
-        return list(self._tools.keys())
+        """All registered tool names (read-only and mutating alike), sorted by name."""
+        with self._lock:
+            return sorted(self._tools)
 
 
 # Global singleton

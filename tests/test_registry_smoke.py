@@ -59,7 +59,7 @@ ALLOWED_ERROR_PATTERNS = tuple(
         r"not configured",
         r"is not enabled",
         r"not available",
-        r"(?i)^no .+ (registered|found)$",  # nothing registered / no app found
+        r"(?i)^no .+ (registered|found|available)\b",  # nothing registered / no app found / no data yet
     )
 )
 
