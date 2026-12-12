@@ -537,3 +537,142 @@ def test_source_tightening_config_env_django_and_flask(monkeypatch):
     assert "sentinel_django_cache_opt_pw" not in dc_dump
     assert dc_res["caches"][0]["location"] == "redis://[REDACTED]@redis:6379/1"
     assert dc_res["caches"][0]["options"]["PASSWORD"] == "[REDACTED]"
+
+
+def test_redact_value_preserves_identity_and_types_when_clean():
+    """Clean values (no masking) return the exact same object and preserve container types."""
+    from collections import ChainMap, OrderedDict, deque, namedtuple
+    from datetime import datetime, timezone
+    from decimal import Decimal
+
+    from debug_agent.redaction import redact_value
+
+    Point = namedtuple("Point", ["x", "y"])
+
+    @dataclasses.dataclass
+    class ServiceInfo:
+        host: str
+        port: int
+
+    pt = Point(x=10, y=20)
+    od = OrderedDict([("zeta", 1), ("alpha", 2), ("mid", 3)])
+    info = ServiceInfo(host="svc.internal", port=8080)
+    s = {"alpha", "beta"}
+    fs = frozenset({"gamma", "delta"})
+    dq = deque(["a", "b"], maxlen=5)
+    cm = ChainMap({"host": "primary"}, {"host": "fallback"})
+    dt = datetime(2026, 12, 13, 1, 2, 3, tzinfo=timezone.utc)
+    dec = Decimal("12345.6789")
+    big_int = 10**40
+    flt = 3.14159
+    raw_bytes = b"plain-bytes-payload"
+    nested = {
+        "point": pt,
+        "ordered": od,
+        "info": info,
+        "items": [1, "two", (3, 4)],
+        "set": s,
+        "frozenset": fs,
+        "deque": dq,
+        "chain": cm,
+        "dt": dt,
+        "dec": dec,
+        "big_int": big_int,
+        "flt": flt,
+        "bytes": raw_bytes,
+    }
+
+    for obj in (pt, od, info, s, fs, dq, cm, dt, dec, big_int, flt, raw_bytes, nested):
+        out = redact_value(obj)
+        assert out is obj, f"clean {type(obj).__name__} was replaced instead of returned as-is"
+
+    assert redact_value(pt)._asdict() == {"x": 10, "y": 20}
+    assert type(redact_value(od)) is OrderedDict
+
+
+def test_redact_value_preserves_container_types_and_untouched_subtrees_when_redacting():
+    """When masking occurs, only affected paths allocate new containers, types stay intact, and inputs stay untouched."""
+    from collections import ChainMap, OrderedDict, deque, namedtuple
+
+    from debug_agent.redaction import redact_value
+
+    # 1. OrderedDict preserves OrderedDict type and key order without mutating input.
+    od = OrderedDict([("zeta", 1), ("password", "orig-db-pass"), ("alpha", 2)])
+    od_res = redact_value(od)
+    assert od_res is not od
+    assert type(od_res) is OrderedDict
+    assert list(od_res.keys()) == ["zeta", "password", "alpha"]
+    assert od_res["password"] == "[REDACTED]"
+    assert od_res["zeta"] == 1 and od_res["alpha"] == 2
+    assert od["password"] == "orig-db-pass"  # original not mutated
+
+    # 2. namedtuple preserves its exact namedtuple class when a sensitive field or value is masked.
+    DbCred = namedtuple("DbCred", ["host", "password"])
+    cred = DbCred(host="db.internal", password="orig-nt-password")
+    cred_res = redact_value(cred)
+    assert cred_res is not cred
+    assert type(cred_res) is DbCred
+    assert cred_res._asdict() == {"host": "db.internal", "password": "[REDACTED]"}
+    assert cred.password == "orig-nt-password"
+
+    Note = namedtuple("Note", ["tag", "text"])
+    bearer_sample = "Bearer " + "placeholder-val-001"
+    note = Note(tag="http", text=bearer_sample)
+    note_res = redact_value(note)
+    assert type(note_res) is Note
+    assert note_res.tag == "http"
+    assert note_res.text == "Bearer [REDACTED]"
+    assert note.text == bearer_sample
+
+    # 3. Only affected path allocates new objects; untouched sibling subtrees are returned as-is.
+    clean_dict = {"host": "db.internal", "port": 5432}
+    clean_list = ["a", "b", "c"]
+    dirty_dict = {"host": "auth.internal", "api_key": "orig-api-key-placeholder"}
+    root = {"clean_dict": clean_dict, "clean_list": clean_list, "dirty": dirty_dict}
+    root_res = redact_value(root)
+    assert root_res is not root
+    assert root_res["clean_dict"] is clean_dict
+    assert root_res["clean_list"] is clean_list
+    assert root_res["dirty"] is not dirty_dict
+    assert root_res["dirty"]["api_key"] == "[REDACTED]"
+    assert dirty_dict["api_key"] == "orig-api-key-placeholder"
+
+    # 4. dataclass, set, frozenset, deque (with maxlen), and ChainMap retain types when redacted.
+    @dataclasses.dataclass(frozen=True)
+    class AuthSpec:
+        issuer: str
+        client_secret: str
+
+    spec = AuthSpec(issuer="idp.local", client_secret="orig-dc-secret")
+    spec_res = redact_value(spec)
+    assert type(spec_res) is AuthSpec
+    assert spec_res.issuer == "idp.local"
+    assert spec_res.client_secret == "[REDACTED]"
+    assert spec.client_secret == "orig-dc-secret"
+
+    raw_set = {"safe", bearer_sample}
+    set_res = redact_value(raw_set)
+    assert type(set_res) is set
+    assert set_res == {"safe", "Bearer [REDACTED]"}
+    assert bearer_sample in raw_set
+
+    raw_fs = frozenset({"safe", bearer_sample})
+    fs_res = redact_value(raw_fs)
+    assert type(fs_res) is frozenset
+    assert fs_res == frozenset({"safe", "Bearer [REDACTED]"})
+
+    raw_dq = deque(["ok", bearer_sample], maxlen=4)
+    dq_res = redact_value(raw_dq)
+    assert type(dq_res) is deque
+    assert dq_res.maxlen == 4
+    assert list(dq_res) == ["ok", "Bearer [REDACTED]"]
+    assert list(raw_dq) == ["ok", bearer_sample]
+
+    m1 = {"host": "primary", "password": "orig-cm-password"}
+    m2 = {"host": "fallback"}
+    cm = ChainMap(m1, m2)
+    cm_res = redact_value(cm)
+    assert type(cm_res) is ChainMap
+    assert cm_res["password"] == "[REDACTED]"
+    assert cm_res.maps[1] is m2  # untouched map stays identical
+    assert m1["password"] == "orig-cm-password"

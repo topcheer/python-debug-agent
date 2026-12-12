@@ -10,9 +10,11 @@ Implements the cross-agent M3 contract:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import re
+from collections import ChainMap, defaultdict, deque
 from typing import Any
 
 REDACTED = "[REDACTED]"
@@ -240,56 +242,239 @@ def redact_cache_key(key: Any) -> Any:
     return s
 
 
+def _rebuild_dict(orig: dict[Any, Any], items: list[tuple[Any, Any]]) -> Any:
+    """Rebuild a dict or dict subclass (e.g. OrderedDict, defaultdict) preserving its type."""
+    if type(orig) is dict:
+        return dict(items)
+    if isinstance(orig, defaultdict):
+        try:
+            return type(orig)(orig.default_factory, items)
+        except TypeError:
+            return dict(items)
+    try:
+        return type(orig)(items)
+    except TypeError:
+        return dict(items)
+
+
 def redact_value_with_count(value: Any) -> tuple[Any, int]:
-    """Recursively redact secrets in *value*, returning ``(redacted, masked_count)``."""
+    """Recursively redact secrets in *value*, returning ``(redacted, masked_count)``.
+
+    Identity guarantee: any subtree where no value is masked is returned as the
+    exact original object (``result is value``), preserving all container and
+    scalar types without mutating inputs.
+
+    Type-preserving rebuilds (only on affected paths):
+    - ``dict`` subclasses (e.g. ``OrderedDict``, ``defaultdict``): rebuilt with
+      the same class; falls back to plain ``dict`` if its constructor rejects
+      an ``items`` iterable.
+    - ``namedtuple``: checked by field name and value, rebuilt via
+      ``type(obj)(*values)``; falls back to plain ``tuple`` on ``TypeError``.
+    - ``list`` / ``tuple`` / ``set`` / ``frozenset`` / ``deque`` / ``ChainMap``:
+      rebuilt with the same class (preserving ``deque.maxlen``); falls back to
+      the corresponding built-in/stdlib container on ``TypeError``.
+    - ``dataclass`` instances: checked by field name and value, rebuilt via
+      ``dataclasses.replace``; falls back to a plain ``dict`` of redacted fields
+      if ``replace`` fails (e.g. ``init=False`` or custom ``__init__``).
+    - ``bytes`` / ``bytearray``: returned as-is when clean; degrades to a
+      redacted UTF-8 ``str`` when a secret is masked inside the bytes.
+    """
     if isinstance(value, SafeDigest):
         return value, 0
     if value is None or isinstance(value, (bool, int, float)):
         return value, 0
     if isinstance(value, str):
         redacted = redact_string(value)
-        return redacted, (1 if redacted != value else 0)
+        if redacted == value:
+            return value, 0
+        return redacted, 1
     if isinstance(value, (bytes, bytearray)):
         decoded = value.decode("utf-8", errors="replace")
         redacted = redact_string(decoded)
-        return redacted, (1 if redacted != decoded else 0)
+        if redacted == decoded:
+            return value, 0
+        return redacted, 1
     if isinstance(value, dict):
-        out: dict[Any, Any] = {}
+        items: list[tuple[Any, Any]] = []
         count = 0
+        changed = False
         for k, v in value.items():
             if isinstance(v, SafeDigest):
-                out[k] = v
+                items.append((k, v))
             elif is_sensitive_key(str(k)):
                 if v is None or isinstance(v, bool):
-                    out[k] = v
+                    items.append((k, v))
                 else:
-                    out[k] = REDACTED
+                    items.append((k, REDACTED))
                     count += 1
+                    changed = True
             else:
                 rv, sub_count = redact_value_with_count(v)
-                out[k] = rv
+                items.append((k, rv))
                 count += sub_count
-        return out, count
+                if sub_count > 0 or rv is not v:
+                    changed = True
+        if not changed:
+            return value, 0
+        return _rebuild_dict(value, items), count
+    if isinstance(value, ChainMap):
+        new_maps: list[Any] = []
+        count = 0
+        changed = False
+        for m in value.maps:
+            rm, sub_count = redact_value_with_count(m)
+            new_maps.append(rm)
+            count += sub_count
+            if sub_count > 0 or rm is not m:
+                changed = True
+        if not changed:
+            return value, 0
+        try:
+            return type(value)(*new_maps), count
+        except TypeError:
+            return ChainMap(*new_maps), count
     if isinstance(value, list):
         out_list: list[Any] = []
         count = 0
+        changed = False
         for item in value:
             rv, sub_count = redact_value_with_count(item)
             out_list.append(rv)
             count += sub_count
-        return out_list, count
+            if sub_count > 0 or rv is not item:
+                changed = True
+        if not changed:
+            return value, 0
+        if type(value) is list:
+            return out_list, count
+        try:
+            return type(value)(out_list), count
+        except TypeError:
+            return out_list, count
     if isinstance(value, tuple):
+        fields = getattr(value, "_fields", None)
         out_items: list[Any] = []
         count = 0
+        changed = False
+        if isinstance(fields, tuple) and len(fields) == len(value):
+            for fname, item in zip(fields, value):
+                if isinstance(item, SafeDigest):
+                    out_items.append(item)
+                elif is_sensitive_key(str(fname)):
+                    if item is None or isinstance(item, bool):
+                        out_items.append(item)
+                    else:
+                        out_items.append(REDACTED)
+                        count += 1
+                        changed = True
+                else:
+                    rv, sub_count = redact_value_with_count(item)
+                    out_items.append(rv)
+                    count += sub_count
+                    if sub_count > 0 or rv is not item:
+                        changed = True
+            if not changed:
+                return value, 0
+            try:
+                return type(value)(*out_items), count
+            except TypeError:
+                return tuple(out_items), count
         for item in value:
             rv, sub_count = redact_value_with_count(item)
             out_items.append(rv)
             count += sub_count
-        return tuple(out_items), count
+            if sub_count > 0 or rv is not item:
+                changed = True
+        if not changed:
+            return value, 0
+        if type(value) is tuple:
+            return tuple(out_items), count
+        try:
+            return type(value)(out_items), count
+        except TypeError:
+            return tuple(out_items), count
+    if isinstance(value, deque):
+        out_dq: list[Any] = []
+        count = 0
+        changed = False
+        for item in value:
+            rv, sub_count = redact_value_with_count(item)
+            out_dq.append(rv)
+            count += sub_count
+            if sub_count > 0 or rv is not item:
+                changed = True
+        if not changed:
+            return value, 0
+        try:
+            return type(value)(out_dq, maxlen=value.maxlen), count
+        except TypeError:
+            return deque(out_dq, maxlen=value.maxlen), count
+    if isinstance(value, (set, frozenset)):
+        out_set: list[Any] = []
+        count = 0
+        changed = False
+        for item in value:
+            rv, sub_count = redact_value_with_count(item)
+            out_set.append(rv)
+            count += sub_count
+            if sub_count > 0 or rv is not item:
+                changed = True
+        if not changed:
+            return value, 0
+        fallback_cls = frozenset if isinstance(value, frozenset) else set
+        try:
+            return type(value)(out_set), count
+        except TypeError:
+            return fallback_cls(out_set), count
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        all_fields: dict[str, Any] = {}
+        updates: dict[str, Any] = {}
+        count = 0
+        changed = False
+        non_init_changed = False
+        for f in dataclasses.fields(value):
+            try:
+                fval = getattr(value, f.name)
+            except AttributeError:
+                continue
+            if isinstance(fval, SafeDigest):
+                rv = fval
+            elif is_sensitive_key(f.name):
+                if fval is None or isinstance(fval, bool):
+                    rv = fval
+                else:
+                    rv = REDACTED
+                    count += 1
+                    changed = True
+                    if f.init:
+                        updates[f.name] = rv
+                    else:
+                        non_init_changed = True
+            else:
+                rv, sub_count = redact_value_with_count(fval)
+                count += sub_count
+                if sub_count > 0 or rv is not fval:
+                    changed = True
+                    if f.init:
+                        updates[f.name] = rv
+                    else:
+                        non_init_changed = True
+            all_fields[f.name] = rv
+        if not changed:
+            return value, 0
+        if not non_init_changed:
+            try:
+                return dataclasses.replace(value, **updates), count
+            except TypeError:
+                pass
+        return all_fields, count
     return value, 0
 
 
 def redact_value(value: Any) -> Any:
-    """Recursively redact secrets in *value*."""
+    """Recursively redact secrets in *value* while preserving clean subtrees and container types.
+
+    See :func:`redact_value_with_count` for identity and type-fallback details.
+    """
     redacted, _ = redact_value_with_count(value)
     return redacted
