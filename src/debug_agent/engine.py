@@ -15,6 +15,7 @@ from debug_agent.chat_session import ChatSession
 from debug_agent.config import AgentConfig
 from debug_agent.context_compressor import ContextCompressor
 from debug_agent.llm_client import LLMClient, StreamHandler
+from debug_agent.redaction import redact_string, redact_value
 from debug_agent.runtime_switch import configure_runtime_switch
 from debug_agent.system_prompt_builder import SystemPromptBuilder
 from debug_agent.tool_registry import registry
@@ -236,8 +237,16 @@ class DebugEngine:
 
                 cb.on_tool_start(tool_name, tc["function"]["arguments"])
 
-                result = self.tools.execute(tool_name, args)
-                result_str = json.dumps(result, default=str, ensure_ascii=False)
+                try:
+                    result = self.tools.execute(tool_name, args)
+                except Exception as exc:
+                    result = {"error": redact_string(str(exc))}
+                safe_result = redact_value(result)
+                result_str = json.dumps(
+                    safe_result,
+                    default=lambda obj: redact_string(str(obj)),
+                    ensure_ascii=False,
+                )
                 if len(result_str) > 12000:
                     result_str = result_str[:12000]
 

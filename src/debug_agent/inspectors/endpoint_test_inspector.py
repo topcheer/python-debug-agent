@@ -19,6 +19,7 @@ import warnings
 from typing import Any
 from urllib.parse import urlsplit
 
+from debug_agent.redaction import redact_string, redact_value
 from debug_agent.tool_registry import (
     ERR_MUTATING_DISABLED,
     ToolParam,
@@ -188,10 +189,10 @@ def _make_request(
 
         return {
             "status": resp_status,
-            "headers": resp_headers,
-            "body": resp_body,
+            "headers": redact_value(resp_headers),
+            "body": redact_value(resp_body),
             "duration_ms": elapsed_ms,
-            "url": resp_url,
+            "url": redact_string(resp_url),
         }
     except ImportError:
         pass
@@ -229,10 +230,10 @@ def _make_request(
             resp_body = _decode_response_body(raw, truncated)
             return {
                 "status": resp.status,
-                "headers": resp_headers,
-                "body": resp_body,
+                "headers": redact_value(resp_headers),
+                "body": redact_value(resp_body),
                 "duration_ms": elapsed_ms,
-                "url": url,
+                "url": redact_string(url),
             }
     except urllib.error.HTTPError as exc:
         elapsed_ms = round((time.time() - start) * 1000, 2)
@@ -244,10 +245,10 @@ def _make_request(
         resp_body = _decode_response_body(raw, truncated)
         return {
             "status": exc.code,
-            "headers": resp_headers,
-            "body": resp_body,
+            "headers": redact_value(resp_headers),
+            "body": redact_value(resp_body),
             "duration_ms": elapsed_ms,
-            "url": url,
+            "url": redact_string(url),
         }
     except urllib.error.URLError as exc:
         elapsed_ms = round((time.time() - start) * 1000, 2)

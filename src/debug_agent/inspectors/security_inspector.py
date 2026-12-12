@@ -15,6 +15,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
+from debug_agent.redaction import hash_identifier, is_sensitive_key, redact_string, redact_value
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -58,8 +59,8 @@ def _has_secret(config: Any) -> bool:
     )
     if isinstance(config, dict):
         return any(
-            bool(config.get(k))
-            for k in _SECRET_KEYS
+            bool(v) and (k in _SECRET_KEYS or is_sensitive_key(str(k)))
+            for k, v in config.items()
         )
     return any(getattr(config, k, None) for k in _SECRET_KEYS)
 
@@ -85,6 +86,22 @@ def _summarise_auth_config(name: str, config: Any) -> dict:
     }
 
 
+def _sanitize_session_entry(entry: Any) -> dict:
+    """Normalise and sanitize a session entry returned by a callable or method store."""
+    if isinstance(entry, dict):
+        raw_sid = entry.get("session_id") or entry.get("id") or entry.get("sid")
+        sanitized: dict[str, Any] = {}
+        for k, v in entry.items():
+            if k in ("session_id", "id", "sid") and v is not None:
+                sanitized[k] = hash_identifier(v)
+            else:
+                sanitized[k] = redact_value({k: v})[k]
+        if raw_sid is not None and "session_id" not in sanitized:
+            sanitized["session_id"] = hash_identifier(raw_sid)
+        return sanitized
+    return {"session_id": hash_identifier(entry)}
+
+
 def _query_session_store(name: str, store: Any) -> list[dict] | dict:
     """Try several common interfaces to extract sessions from *store*."""
     # Callable returning a list of sessions
@@ -92,9 +109,9 @@ def _query_session_store(name: str, store: Any) -> list[dict] | dict:
         try:
             result = store()
             if isinstance(result, list):
-                return result
+                return [_sanitize_session_entry(item) for item in result]
             if isinstance(result, dict) and "sessions" in result:
-                return result["sessions"]
+                return [_sanitize_session_entry(item) for item in result["sessions"]]
         except Exception:
             pass
 
@@ -103,7 +120,7 @@ def _query_session_store(name: str, store: Any) -> list[dict] | dict:
         fn = getattr(store, method, None)
         if callable(fn):
             try:
-                return list(fn())
+                return [_sanitize_session_entry(item) for item in fn()]
             except Exception:
                 continue
 
@@ -118,15 +135,16 @@ def _query_session_store(name: str, store: Any) -> list[dict] | dict:
 
 
 def _normalise_session(sid: Any, data: Any) -> dict:
+    hashed_sid = hash_identifier(sid)
     if isinstance(data, dict):
         return {
-            "session_id": str(sid),
-            "user": data.get("user") or data.get("username") or data.get("user_id"),
+            "session_id": hashed_sid,
+            "user": redact_value(data.get("user") or data.get("username") or data.get("user_id")),
             "created": data.get("created") or data.get("created_at"),
             "last_access": data.get("last_access") or data.get("last_activity") or data.get("updated"),
             "ip": data.get("ip") or data.get("remote_addr") or data.get("ip_address"),
         }
-    return {"session_id": str(sid), "data": str(data)}
+    return {"session_id": hashed_sid, "data": redact_string(str(data))}
 
 
 def _detect_cors_from_frameworks() -> dict | None:

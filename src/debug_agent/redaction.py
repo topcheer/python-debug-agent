@@ -1,0 +1,295 @@
+"""Unified secret redaction for all debug agent tool outputs and inspectors.
+
+Implements the cross-agent M3 contract:
+- Always-on exit redaction (no disable switch, no opt-out env var).
+- Case/separator/camelCase-insensitive key-name matching with metadata exemptions.
+- Value-pattern redaction across all strings (including nested JSON strings).
+- Unified ``[REDACTED]`` placeholder that never leaks prefix, suffix, or length.
+- 8-char SHA-256 hash helper for session identifiers (never raw session IDs).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from typing import Any
+
+REDACTED = "[REDACTED]"
+
+
+class SafeDigest(str):
+    """Short non-reversible digest (e.g. 8-char SHA-256 hex prefix) for session IDs.
+
+    Because ``session_id`` is a sensitive key root for arbitrary tools, returning
+    a ``SafeDigest`` from ``get_active_sessions`` lets the exit redactor preserve
+    the safe 8-char hash while still masking raw ``session_id`` strings elsewhere.
+    """
+
+
+def hash_identifier(value: Any) -> SafeDigest:
+    """Return the first 8 lowercase hex characters of SHA-256(str(value))."""
+    digest = hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:8]
+    return SafeDigest(digest)
+
+
+# ─── Key-name rules (M3 rules 2 & 3) ─────────────────────────────────────────
+
+_CAMEL_BOUNDARY_1 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
+_SEP_RE = re.compile(r"[^a-zA-Z0-9]+")
+
+_METADATA_TOKENS = frozenset({
+    "count",
+    "size",
+    "length",
+    "enabled",
+    "present",
+    "type",
+    "name",
+    "ttl",
+    "expiry",
+    "max",
+    "min",
+    "limit",
+    "timeout",
+    "age",
+    "status",
+    "policy",
+    "algorithm",
+    "configured",
+    "required",
+    "rotation",
+})
+_METADATA_PREFIXES = frozenset({"has", "is"})
+
+_SENSITIVE_TOKENS = frozenset({
+    "password",
+    "passwords",
+    "passwd",
+    "pwd",
+    "secret",
+    "secrets",
+    "token",
+    "tokens",
+    "credential",
+    "credentials",
+    "authorization",
+    "cookie",
+    "cookies",
+    "jwt",
+    "bearer",
+    "dsn",
+})
+
+_SENSITIVE_COMPACT_ROOTS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "accesskey",
+    "privatekey",
+    "signingkey",
+    "encryptionkey",
+    "credential",
+    "authorization",
+    "setcookie",
+    "cookie",
+    "sessionid",
+    "connectionstring",
+    "clientsecret",
+    "accountkey",
+    "sharedaccesskey",
+)
+
+
+def _tokenize_key(key: str) -> list[str]:
+    s = _CAMEL_BOUNDARY_1.sub(r"\1_\2", str(key))
+    s = _CAMEL_BOUNDARY_2.sub(r"\1_\2", s)
+    return [tok.lower() for tok in _SEP_RE.split(s) if tok]
+
+
+def is_sensitive_key(key: str) -> bool:
+    """Return True when *key* names a secret (and not a metadata descriptor)."""
+    tokens = _tokenize_key(key)
+    if not tokens:
+        return False
+    if tokens[0] in _METADATA_PREFIXES:
+        return False
+    if any(tok in _METADATA_TOKENS for tok in tokens):
+        return False
+    if any(tok in _SENSITIVE_TOKENS for tok in tokens):
+        return True
+    compact = "".join(tokens)
+    return any(root in compact for root in _SENSITIVE_COMPACT_ROOTS)
+
+
+# ─── Value-pattern rules (M3 rule 4) ─────────────────────────────────────────
+
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_PEM_TRUNCATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$")
+
+_SENSITIVE_HEADER_LINE_RE = re.compile(
+    r"(?im)^([ \t]*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-API-Key)[ \t]*:[ \t]*)"
+    r"(?!\[REDACTED\][ \t]*$)(.+)$"
+)
+
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+)
+
+_SECRET_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    r"sk-[A-Za-z0-9_-]{10,}"
+    r"|ghp_[A-Za-z0-9]{10,}"
+    r"|github_pat_[A-Za-z0-9_]{10,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|AIza[0-9A-Za-z_-]{16,}"
+    r"|xox[a-zA-Z]-[A-Za-z0-9-]{8,}"
+    r"|glpat-[A-Za-z0-9_-]{10,}"
+    r"|hvs\.[A-Za-z0-9_-]{10,}"
+    r")"
+)
+
+_URL_CRED_RE = re.compile(
+    r"\b([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)(?!\[REDACTED\]@)([^\s/@:]*:[^\s/@]+)@"
+)
+
+_CONN_STR_SECRET_RE = re.compile(
+    r"(?i)(\b(?:password|pwd|accountkey|sharedaccesskey)\s*=\s*)"
+    r"(?!\[REDACTED\])(?:\"[^\"]*\"|'[^']*'|[^;\s,\"')\}]+)"
+)
+
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:access_token|api_key|apikey|token|secret|password|passwd|pwd|key|"
+    r"auth|signature|sig|client_secret|session_id|jwt)=)"
+    r"(?!\[REDACTED\])([^&#\s\"']+)"
+)
+
+_BEARER_RE = re.compile(
+    r"(?i)\b(Bearer)\s+(?!\[REDACTED\])([A-Za-z0-9._~+/=-]{6,})"
+)
+
+_BASIC_RE = re.compile(
+    r"(?<![A-Za-z0-9])(Basic)\s+(?!\[REDACTED\])(?!(?:[A-Z]?[a-z]+)(?:\s|$|[.,;]))"
+    r"([A-Za-z0-9._~+/:=-]{4,})"
+)
+
+_CACHE_KEY_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]{1,64}?)([:=])(.+)$")
+_CACHE_KEY_SENSITIVE_PREFIXES = frozenset({"session", "sess", "sid", "auth"})
+
+
+def _redact_raw_text(text: str) -> str:
+    """Apply all value-pattern redactions to a plain string (idempotent)."""
+    s = text
+    if "PRIVATE KEY-----" in s:
+        s = _PEM_BLOCK_RE.sub(REDACTED, s)
+        s = _PEM_TRUNCATED_RE.sub(REDACTED, s)
+    if ":" in s:
+        s = _SENSITIVE_HEADER_LINE_RE.sub(rf"\1{REDACTED}", s)
+    if "eyJ" in s:
+        s = _JWT_RE.sub(REDACTED, s)
+    s = _SECRET_PREFIX_RE.sub(REDACTED, s)
+    if "://" in s and "@" in s:
+        s = _URL_CRED_RE.sub(rf"\1{REDACTED}@", s)
+    if "=" in s:
+        s = _CONN_STR_SECRET_RE.sub(rf"\1{REDACTED}", s)
+        if "?" in s or "&" in s:
+            s = _QUERY_SECRET_RE.sub(rf"\1{REDACTED}", s)
+    if " " in s or "\t" in s:
+        s = _BEARER_RE.sub(rf"\1 {REDACTED}", s)
+        s = _BASIC_RE.sub(rf"\1 {REDACTED}", s)
+    return s
+
+
+def redact_string(text: str) -> str:
+    """Redact secrets inside a string, parsing JSON objects/arrays when valid."""
+    if isinstance(text, SafeDigest) or not text:
+        return text
+    stripped = text.strip()
+    if (stripped.startswith("{") and stripped.endswith("}")) or (
+        stripped.startswith("[") and stripped.endswith("]")
+    ):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            redacted, count = redact_value_with_count(parsed)
+            if count > 0:
+                return json.dumps(redacted, ensure_ascii=False)
+            return text
+    return _redact_raw_text(text)
+
+
+def redact_cache_key(key: Any) -> Any:
+    """Redact secret-like cache keys while leaving normal keys readable."""
+    if not isinstance(key, str):
+        return redact_value(key)
+    s = redact_string(key)
+    m = _CACHE_KEY_PREFIX_RE.match(s)
+    if m:
+        prefix, sep, rest = m.group(1), m.group(2), m.group(3)
+        if rest != REDACTED and (
+            prefix.lower() in _CACHE_KEY_SENSITIVE_PREFIXES or is_sensitive_key(prefix)
+        ):
+            return f"{prefix}{sep}{REDACTED}"
+    return s
+
+
+def redact_value_with_count(value: Any) -> tuple[Any, int]:
+    """Recursively redact secrets in *value*, returning ``(redacted, masked_count)``."""
+    if isinstance(value, SafeDigest):
+        return value, 0
+    if value is None or isinstance(value, (bool, int, float)):
+        return value, 0
+    if isinstance(value, str):
+        redacted = redact_string(value)
+        return redacted, (1 if redacted != value else 0)
+    if isinstance(value, (bytes, bytearray)):
+        decoded = value.decode("utf-8", errors="replace")
+        redacted = redact_string(decoded)
+        return redacted, (1 if redacted != decoded else 0)
+    if isinstance(value, dict):
+        out: dict[Any, Any] = {}
+        count = 0
+        for k, v in value.items():
+            if isinstance(v, SafeDigest):
+                out[k] = v
+            elif is_sensitive_key(str(k)):
+                if v is None or isinstance(v, bool):
+                    out[k] = v
+                else:
+                    out[k] = REDACTED
+                    count += 1
+            else:
+                rv, sub_count = redact_value_with_count(v)
+                out[k] = rv
+                count += sub_count
+        return out, count
+    if isinstance(value, list):
+        out_list: list[Any] = []
+        count = 0
+        for item in value:
+            rv, sub_count = redact_value_with_count(item)
+            out_list.append(rv)
+            count += sub_count
+        return out_list, count
+    if isinstance(value, tuple):
+        out_items: list[Any] = []
+        count = 0
+        for item in value:
+            rv, sub_count = redact_value_with_count(item)
+            out_items.append(rv)
+            count += sub_count
+        return tuple(out_items), count
+    return value, 0
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively redact secrets in *value*."""
+    redacted, _ = redact_value_with_count(value)
+    return redacted

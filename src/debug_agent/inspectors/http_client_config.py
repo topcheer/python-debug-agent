@@ -19,6 +19,7 @@ import time
 import urllib.request
 from typing import Any
 
+from debug_agent.redaction import redact_string
 from debug_agent.tool_registry import ToolParam, debug_tool
 
 # /etc/resolv.conf on Linux and macOS. Module-level so tests can point it at a fixture.
@@ -43,7 +44,7 @@ def _redact_proxy(url: Any) -> Any:
     """Strip credentials from a proxy URL before it reaches the model."""
     if not isinstance(url, str) or not url:
         return url
-    return re.sub(r"(//)[^/@:]+:[^/@]+@", r"\1***@", url)
+    return redact_string(url)
 
 
 def _tls_version_name(version: Any) -> str | None:

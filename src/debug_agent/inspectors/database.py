@@ -6,6 +6,7 @@ import sys
 import warnings
 from typing import Any
 
+from debug_agent.redaction import redact_string
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -69,16 +70,7 @@ def get_sqlalchemy_engines() -> dict:
             pool_info["overflow"] = pool.overflow()
             pool_info["checked_out_total"] = pool.status()
 
-        url = str(engine.url)
-        # Mask password in URL
-        if "" in url:
-            parts = url.split("@")
-            if len(parts) >= 2:
-                cred = parts[0].split(":")
-                if len(cred) >= 3:
-                    cred[-1] = "***"
-                    parts[0] = ":".join(cred)
-                    url = "@".join(parts)
+        url = redact_string(str(engine.url))
 
         result.append({
             "url": url,

@@ -113,7 +113,7 @@ def test_http_client_config_proxy_from_environment_is_redacted(monkeypatch):
     )
     monkeypatch.setattr(hcc.urllib.request, "getproxies_environment", lambda: {"http": "x"})
     result = registry.execute("get_http_client_config", {})
-    assert result["proxy"] == {"mode": "env", "http": "http://***@proxy:3128", "https": None, "no_proxy": "localhost,127.0.0.1"}
+    assert result["proxy"] == {"mode": "env", "http": "http://[REDACTED]@proxy:3128", "https": None, "no_proxy": "localhost,127.0.0.1"}
     assert "secret" not in str(result)
 
     monkeypatch.setattr(hcc.urllib.request, "getproxies", lambda: {})

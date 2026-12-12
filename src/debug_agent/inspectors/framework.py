@@ -6,6 +6,7 @@ import sys
 import warnings
 from typing import Any
 
+from debug_agent.redaction import REDACTED, is_sensitive_key, redact_string, redact_value
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -93,6 +94,24 @@ def get_routes() -> dict:
     return {"framework": ftype, "route_count": len(routes), "routes": routes}
 
 
+def _format_middleware_entry(entry: Any) -> str:
+    """Format a Starlette/FastAPI Middleware entry without exposing secret kwargs."""
+    cls = getattr(entry, "cls", None)
+    kwargs = getattr(entry, "kwargs", None)
+    if kwargs is None:
+        kwargs = getattr(entry, "options", None)
+    args = getattr(entry, "args", ())
+    if cls is not None and isinstance(kwargs, dict):
+        cls_name = getattr(cls, "__name__", str(cls))
+        parts: list[str] = [cls_name]
+        for arg in args or ():
+            parts.append(repr(redact_value(arg)))
+        for k, v in redact_value(kwargs).items():
+            parts.append(f"{k}={v!r}")
+        return redact_string(f"Middleware({', '.join(parts)})")
+    return redact_string(str(entry))
+
+
 @debug_tool("get_middleware", "List registered middleware (FastAPI/Starlette/FastAPI)")
 def get_middleware() -> dict:
     ftype, app = _find_app()
@@ -103,7 +122,7 @@ def get_middleware() -> dict:
     if ftype == "fastapi":
         try:
             mw_stack = app.user_middleware
-            middlewares = [str(m) for m in mw_stack]
+            middlewares = [_format_middleware_entry(m) for m in mw_stack]
         except Exception:
             pass
     elif ftype == "flask":
@@ -142,11 +161,11 @@ def get_environment_variables(prefix: str = ToolParam("Filter by prefix (e.g. 'P
     prefix = str(prefix or "").upper()
     if prefix:
         env = {k: v for k, v in env.items() if k.upper().startswith(prefix)}
-    # Mask potential secrets
+    # Mask potential secrets using the unified M3 contract
     masked = {}
     for k, v in env.items():
-        if any(s in k.upper() for s in ["KEY", "SECRET", "PASSWORD", "TOKEN", "CREDENTIAL"]):
-            masked[k] = "***masked***"
+        if is_sensitive_key(k):
+            masked[k] = REDACTED
         else:
-            masked[k] = v
+            masked[k] = redact_string(v)
     return {"variables": masked, "count": len(masked)}

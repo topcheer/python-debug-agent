@@ -13,6 +13,7 @@ from collections import deque
 from typing import Any
 from urllib.parse import urlparse
 
+from debug_agent.redaction import redact_string
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -38,9 +39,25 @@ def reset_outbound_stats() -> None:
         _outbound_stats["hosts"] = {}
 
 
+def _extract_safe_host(url: str) -> str:
+    """Return host[:port] without embedded user:pass@ credentials."""
+    parsed = urlparse(str(url))
+    hostname = parsed.hostname
+    if hostname:
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        return f"{hostname}:{port}" if port is not None else hostname
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[-1]
+    return redact_string(netloc) if netloc else "unknown"
+
+
 def _record_call(url: str, duration_ms: float, error: bool = False) -> None:
     """Record a single outbound HTTP call."""
-    host = urlparse(url).netloc or "unknown"
+    host = _extract_safe_host(url)
     with _stats_lock:
         _outbound_stats["total"] += 1
         _outbound_stats["latencies"].append(duration_ms)

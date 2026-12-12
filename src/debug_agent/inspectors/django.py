@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from debug_agent.redaction import REDACTED, is_sensitive_key, redact_value
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -25,23 +26,14 @@ def _django_configured() -> bool:
 
 
 def _mask_secret(value: Any) -> Any:
-    """Mask values that look like secrets (strings keyed off context in caller)."""
-    if isinstance(value, str) and value:
-        return "***masked***" if len(value) > 4 else "***"
-    if isinstance(value, (list, tuple)):
-        return [_mask_secret(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _mask_secret(v) for k, v in value.items()}
-    return value
-
-
-# Settings key substrings that should be masked in the audit output.
-_SECRET_HINTS = ("KEY", "SECRET", "PASSWORD", "TOKEN", "CREDENTIAL", "API")
+    """Mask secret values uniformly with [REDACTED] (never reflecting length)."""
+    if value is None or isinstance(value, bool):
+        return value
+    return REDACTED
 
 
 def _is_secret_key(key: str) -> bool:
-    upper = key.upper()
-    return any(hint in upper for hint in _SECRET_HINTS)
+    return is_sensitive_key(key)
 
 
 # ─── Tools ───────────────────────────────────────────────────────────────────
@@ -64,10 +56,8 @@ def get_django_settings() -> dict:
     databases = {}
     for name, db in (getattr(settings, "DATABASES", {}) or {}).items():
         entry = dict(db) if isinstance(db, dict) else {}
-        # Mask the password inside each database ENGINE/credentials block.
-        if "PASSWORD" in entry:
-            entry["PASSWORD"] = "***masked***"
-        databases[name] = entry
+        # Recursively redact credentials in DATABASES (PASSWORD, OPTIONS, URLs).
+        databases[name] = redact_value(entry)
 
     # Masked secrets: any setting whose key looks like a secret.
     masked: dict[str, Any] = {}
@@ -243,13 +233,13 @@ def get_django_cache() -> dict:
     for alias, cfg in caches_config.items():
         cfg = dict(cfg) if isinstance(cfg, dict) else {}
         backend = cfg.get("BACKEND", "")
-        location = cfg.get("LOCATION", "")
+        location = redact_value(cfg.get("LOCATION", ""))
         info: dict[str, Any] = {
             "alias": alias,
             "backend": backend,
             "backend_type": backend.rsplit(".", 1)[-1] if backend else "",
             "location": location,
-            "options": dict(cfg.get("OPTIONS", {}) or {}),
+            "options": redact_value(dict(cfg.get("OPTIONS", {}) or {})),
             "key_prefix": cfg.get("KEY_PREFIX", ""),
             "timeout": cfg.get("TIMEOUT", None),
         }

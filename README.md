@@ -594,6 +594,14 @@ only trust it behind one you control). All of this applies to every mount:
 Flask (`create_flask_blueprint`), FastAPI (`create_fastapi_router`), Starlette
 (`create_starlette_app`) and Django (`create_django_urls`).
 
+All tool results and error messages pass through always-on recursive secret
+redaction before reaching the model: sensitive keys and secret value patterns
+(JWTs, PEM private keys, common token prefixes, URL/connection-string
+credentials, Bearer/Basic auth, sensitive headers) are replaced uniformly with
+`[REDACTED]` without exposing length or prefix/suffix characters, and
+`get_active_sessions` reports only the first 8 hex characters of each session
+ID's SHA-256 hash. Redaction cannot be disabled.
+
 ## Run the Demo
 
 The demo uses **Flask** + **redis-py** + **SQLAlchemy** + **Celery**. Start Redis with Docker Compose first:

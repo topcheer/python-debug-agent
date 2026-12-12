@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from debug_agent.redaction import redact_cache_key
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -195,7 +196,7 @@ def get_cache_keys(
         "name": name,
         "type": cache_type,
         "total": len(keys),
-        "keys": keys[:500],  # cap to avoid huge responses
+        "keys": [redact_cache_key(k) for k in keys[:500]],  # cap to avoid huge responses
     }
 
 

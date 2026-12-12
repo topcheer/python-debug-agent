@@ -9,6 +9,8 @@ import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, get_type_hints
 
+from debug_agent.redaction import redact_string, redact_value
+
 
 @dataclass
 class ToolParam:
@@ -255,9 +257,9 @@ class ToolRegistry:
             return {"error": f"{missing.name} is required"}
         try:
             result = tool.execute(**kwargs)
-            return result
+            return redact_value(result)
         except Exception as e:
-            return {"error": str(e)}
+            return {"error": redact_string(str(e))}
 
     def names(self) -> list[str]:
         """All registered tool names (read-only and mutating alike), sorted by name."""

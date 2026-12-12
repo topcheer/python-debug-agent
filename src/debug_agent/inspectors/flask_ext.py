@@ -11,43 +11,21 @@ import sys
 import warnings
 from typing import Any
 
+from debug_agent.redaction import REDACTED, is_sensitive_key, redact_value
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
 
 
-_SECRET_HINTS = ("KEY", "SECRET", "PASSWORD", "TOKEN", "CREDENTIAL", "API")
-
-
 def _is_secret_key(key: str) -> bool:
-    upper = key.upper()
-    return any(hint in upper for hint in _SECRET_HINTS)
+    return is_sensitive_key(key)
 
 
 def _mask_value(value: Any) -> Any:
-    if isinstance(value, (str, bytes)) and value:
-        return "***masked***" if len(value) > 4 else "***"
-    if isinstance(value, dict):
-        return {k: _mask_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_mask_value(v) for v in value]
-    return value
-
-
-def _mask_nested(value: Any) -> Any:
-    """Recursively mask secret keys inside nested Flask config structures."""
-    if isinstance(value, dict):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if _is_secret_key(str(k)):
-                out[k] = _mask_value(v)
-            else:
-                out[k] = _mask_nested(v)
-        return out
-    if isinstance(value, (list, tuple)):
-        return [_mask_nested(v) for v in value]
-    return value
+    if value is None or isinstance(value, bool):
+        return value
+    return REDACTED
 
 
 def _find_flask_app():
@@ -147,17 +125,8 @@ def get_flask_config() -> dict:
         value = config[key]
         if _is_secret_key(key):
             safe[key] = _mask_value(value)
-        elif isinstance(value, (str, bytes)) and value:
-            # Also mask inline credentials in connection-string-like values.
-            low = key.upper()
-            if "URL" in low or "URI" in low or "DATABASE" in low or "DSN" in low:
-                safe[key] = _mask_value(value)
-            else:
-                safe[key] = value
-        elif isinstance(value, (dict, list, tuple)):
-            safe[key] = _mask_nested(value)
         else:
-            safe[key] = value
+            safe[key] = redact_value(value)
 
     debug_mode = bool(config.get("DEBUG"))
     testing_mode = bool(config.get("TESTING"))

@@ -88,14 +88,14 @@ def test_get_config_snapshot_masks_nested_secrets():
 
         cfg = result["configs"]["app"]
         assert cfg["host"] == "localhost"
-        assert cfg["top_secret"] == "***"
+        assert cfg["top_secret"] == "[REDACTED]"
         assert cfg["database"]["host"] == "db.internal"
-        assert cfg["database"]["password"] == "***"
-        assert cfg["database"]["tls"]["private_key"] == "***"
+        assert cfg["database"]["password"] == "[REDACTED]"
+        assert cfg["database"]["tls"]["private_key"] == "[REDACTED]"
         assert cfg["integrations"][0]["name"] == "billing"
-        assert cfg["integrations"][0]["api_key"] == "***"
-        assert cfg["integrations"][0]["token"] == "***"
-        assert cfg["integrations"][1]["credential"] == "***"
+        assert cfg["integrations"][0]["api_key"] == "[REDACTED]"
+        assert cfg["integrations"][0]["token"] == "[REDACTED]"
+        assert cfg["integrations"][1]["credential"] == "[REDACTED]"
         assert result["masked_values"] == 6
     finally:
         ci._registered_configs.clear()

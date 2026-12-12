@@ -5,16 +5,20 @@ Register config dicts at runtime so they can be introspected:
     from debug_agent.inspectors.config_inspector import register_config
     register_config("flask", {"DEBUG": True, "SQLALCHEMY_DATABASE_URI": "..."})
 
-Sensitive keys (matching password|secret|token|api.?key|private.?key|credential)
-are automatically masked as ``"***"``.
+Sensitive keys and secret value patterns are automatically masked as ``"[REDACTED]"``.
 """
 
 from __future__ import annotations
 
 import os
-import re
 from typing import Any
 
+from debug_agent.redaction import (
+    REDACTED,
+    is_sensitive_key,
+    redact_string,
+    redact_value_with_count,
+)
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -43,54 +47,22 @@ def register_config(
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
-_SENSITIVE_RE = re.compile(r"password|secret|token|api.?key|private.?key|credential", re.IGNORECASE)
-
 
 def _is_sensitive(key: str) -> bool:
-    return bool(_SENSITIVE_RE.search(str(key)))
+    return is_sensitive_key(key)
 
 
 def _mask(key: str, value: Any) -> Any:
     if _is_sensitive(key):
-        return "***"
-    return value
-
-
-def _mask_value(value: Any) -> tuple[Any, int]:
-    """Recursively mask sensitive keys inside nested dicts and lists."""
-    if isinstance(value, dict):
-        masked_dict: dict[str, Any] = {}
-        count = 0
-        for k, v in value.items():
-            if _is_sensitive(k):
-                masked_dict[k] = "***"
-                count += 1
-            else:
-                mv, sub_count = _mask_value(v)
-                masked_dict[k] = mv
-                count += sub_count
-        return masked_dict, count
-    if isinstance(value, list):
-        masked_list: list[Any] = []
-        count = 0
-        for item in value:
-            mv, sub_count = _mask_value(item)
-            masked_list.append(mv)
-            count += sub_count
-        return masked_list, count
-    if isinstance(value, tuple):
-        masked_items: list[Any] = []
-        count = 0
-        for item in value:
-            mv, sub_count = _mask_value(item)
-            masked_items.append(mv)
-            count += sub_count
-        return tuple(masked_items), count
-    return value, 0
+        if value is None or isinstance(value, bool):
+            return value
+        return REDACTED
+    masked, _ = redact_value_with_count(value)
+    return masked
 
 
 def _mask_config(config: dict[str, Any]) -> dict[str, Any]:
-    masked, _ = _mask_value(config)
+    masked, _ = redact_value_with_count(config)
     return masked
 
 
@@ -112,7 +84,7 @@ def get_config_snapshot() -> dict:
     snapshot: dict[str, Any] = {}
     masked_total = 0
     for name, config in _registered_configs.items():
-        masked_cfg, count = _mask_value(config)
+        masked_cfg, count = redact_value_with_count(config)
         snapshot[name] = masked_cfg
         masked_total += count
 
@@ -136,11 +108,15 @@ def get_env_vars(
     for key in sorted(os.environ):
         if prefix and not key.startswith(prefix):
             continue
+        raw_val = os.environ[key]
         if _is_sensitive(key):
-            env[key] = "***"
+            env[key] = REDACTED
             masked.append(key)
         else:
-            env[key] = os.environ[key]
+            redacted_val = redact_string(raw_val)
+            env[key] = redacted_val
+            if redacted_val != raw_val:
+                masked.append(key)
 
     return {
         "prefix": prefix or None,
