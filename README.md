@@ -519,6 +519,7 @@ def check_redis():
 | `DEBUG_AGENT_MAX_HISTORY` | `100` | Stored messages per session (oldest whole rounds dropped) |
 | `DEBUG_AGENT_MAX_BODY_BYTES` | `1048576` | Request body limit for POST endpoints (413 beyond) |
 | `DEBUG_AGENT_RATE_LIMIT` | `60` | `POST /agent/api/chat` requests per client IP per minute (429 beyond) |
+| `DEBUG_AGENT_TRUSTED_PROXIES` | *(empty)* | Comma-separated extra reverse proxy IPs or CIDRs (e.g. `203.0.113.0/24`). Loopback and private peers (`127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `::1`, `fc00::/7`, `fe80::/10`) are trusted by default; when deploying behind a public reverse proxy you must add its IP/CIDR here, otherwise `X-Forwarded-For` is ignored and all clients share one rate-limit bucket |
 | `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples for `get_metric_trends` / `get_metric_history`; `0` disables sampling, other values outside `1..3600` fall back to `10`; 720 samples are kept |
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `run_scheduled_job_now`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host, case-insensitive). Loopback is always allowed; everything else is rejected |
@@ -589,8 +590,11 @@ With a key set, present it as `Authorization: Bearer <key>`, `X-API-Key: <key>`,
 or open the UI as `/agent?api_key=<key>` (the page then sends it as a Bearer
 header on every request). CORS becomes same-origin only unless
 `DEBUG_AGENT_CORS_ORIGIN` names an explicit origin. `POST /api/chat` is
-rate-limited per client IP (first `X-Forwarded-For` hop when behind a proxy —
-only trust it behind one you control). All of this applies to every mount:
+rate-limited per client IP: `X-Forwarded-For` is honoured (walked right-to-left,
+skipping trusted proxies) only when the direct peer is loopback, private, or
+listed in `DEBUG_AGENT_TRUSTED_PROXIES` (when deployed behind a public reverse
+proxy, add its IP/CIDR to `DEBUG_AGENT_TRUSTED_PROXIES` or all clients will be
+counted as the proxy's address and share one rate-limit bucket). All of this applies to every mount:
 Flask (`create_flask_blueprint`), FastAPI (`create_fastapi_router`), Starlette
 (`create_starlette_app`) and Django (`create_django_urls`).
 

@@ -9,6 +9,7 @@ try:
 except Exception:
     __version__ = "0.0.0"
 
+from debug_agent.client_ip import parse_trusted_proxies, resolve_client_ip
 from debug_agent.config import AgentConfig
 from debug_agent.tool_registry import debug_tool, ToolParam, registry
 from debug_agent.engine import DebugEngine, ChatCallback
@@ -21,7 +22,8 @@ from debug_agent.runtime_switch import is_enabled, set_enabled
 __all__ = [
     "AgentConfig", "debug_tool", "ToolParam", "registry", "DebugEngine", "ChatCallback",
     "ChatSession", "SystemPromptBuilder", "ContextCompressor", "CompressionResult",
-    "LLMClient", "StreamHandler", "setup", "set_enabled", "is_enabled", "__version__",
+    "LLMClient", "StreamHandler", "setup", "set_enabled", "is_enabled",
+    "resolve_client_ip", "parse_trusted_proxies", "__version__",
 ]
 
 

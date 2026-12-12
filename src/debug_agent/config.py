@@ -13,6 +13,7 @@ _FALSE_VALUES = {"0", "f", "false", "no", "off"}
 DEFAULT_METRICS_INTERVAL_SECONDS = 10
 MAX_METRICS_INTERVAL_SECONDS = 3600
 METRICS_INTERVAL_ENV = "DEBUG_AGENT_METRICS_INTERVAL_SECONDS"
+TRUSTED_PROXIES_ENV = "DEBUG_AGENT_TRUSTED_PROXIES"
 
 
 def normalize_metrics_interval(seconds: int) -> int:
@@ -166,6 +167,11 @@ class AgentConfig:
     # enabled/disabled. It decides the initial state too. Empty = no file polling.
     enabled_file: str = ""
 
+    # Comma-separated extra trusted reverse proxy IPs or CIDRs
+    # (DEBUG_AGENT_TRUSTED_PROXIES). Loopback and RFC 1918/ULA/link-local peers
+    # are trusted by default; public reverse proxies must be listed here.
+    trusted_proxies: str = ""
+
     llm: LLMConfig = field(default_factory=LLMConfig)
 
     def __post_init__(self, api_key: str):
@@ -187,6 +193,7 @@ class AgentConfig:
             allow_mutating_tools=_env_bool("DEBUG_AGENT_ALLOW_MUTATING_TOOLS", False),
             runtime_toggle=_env_bool("DEBUG_AGENT_RUNTIME_TOGGLE", False),
             enabled_file=os.getenv("DEBUG_AGENT_ENABLED_FILE", ""),
+            trusted_proxies=os.getenv(TRUSTED_PROXIES_ENV, ""),
             llm=LLMConfig(
                 base_url=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
                 api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", ""),

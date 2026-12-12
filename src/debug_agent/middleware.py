@@ -37,8 +37,13 @@ import logging
 import queue
 import threading
 import time
-from typing import Any, AsyncIterator, Callable, Generator, Mapping, Optional
+from typing import Any, AsyncIterator, Callable, Generator, Mapping, Optional, Sequence
 
+from debug_agent.client_ip import (
+    IPNetwork,
+    parse_trusted_proxies,
+    resolve_client_ip,
+)
 from debug_agent.config import AgentConfig
 from debug_agent.engine import ChatCallback, DebugEngine
 from debug_agent.runtime_switch import is_enabled, set_enabled  # noqa: F401 - set_enabled re-exported
@@ -131,24 +136,14 @@ def cors_headers(config: AgentConfig) -> dict[str, str]:
     return headers
 
 
-def _strip_port(addr: str) -> str:
-    """``host:port`` -> ``host`` (IPv4 and bracketed IPv6); anything else is returned as-is."""
-    if addr.startswith("["):
-        end = addr.find("]")
-        return addr[1:end] if end > 0 else addr
-    if addr.count(":") == 1:
-        return addr.rsplit(":", 1)[0]
-    return addr
-
-
-def client_ip(forwarded_for: Optional[str], remote_addr: Optional[str]) -> str:
-    """Prefer the first X-Forwarded-For hop (set by your proxy), else the remote address.
-
-    Spoofable when not behind a trusted proxy.
-    """
-    if forwarded_for:
-        return forwarded_for.split(",", 1)[0].strip()
-    return _strip_port(remote_addr or "")
+def client_ip(
+    forwarded_for: Optional[str],
+    remote_addr: Optional[str],
+    trusted_proxies: Sequence[IPNetwork] = (),
+) -> str:
+    """Resolve client IP from *forwarded_for* and *remote_addr* via :func:`resolve_client_ip`."""
+    headers = {"X-Forwarded-For": forwarded_for} if forwarded_for else None
+    return resolve_client_ip(remote_addr, headers, trusted_proxies)
 
 
 def _content_length(value: Any) -> Optional[int]:
@@ -242,6 +237,7 @@ class RequestGuard:
         self.config = config
         self.cors = cors_headers(config)
         self.limiter = RateLimiter(config.rate_limit_per_minute)
+        self.trusted_proxies = parse_trusted_proxies(config.trusted_proxies)
 
     def is_preflight(self, method: str) -> bool:
         return method.upper() == "OPTIONS"
@@ -251,9 +247,13 @@ class RequestGuard:
         if not is_authorized(extract_api_key(headers, query), self.config.api_key):
             raise HttpError(401, "unauthorized")
 
+    def client_ip(self, headers: Mapping[str, str], remote_addr: Optional[str]) -> str:
+        """Resolve the client IP using this guard's pre-parsed trusted proxy list."""
+        return resolve_client_ip(remote_addr, headers, self.trusted_proxies)
+
     def check_rate_limit(self, headers: Mapping[str, str], remote_addr: Optional[str]) -> None:
         """Raise 429 when the client IP exhausted its per-minute chat budget."""
-        ip = client_ip(_header(headers, "X-Forwarded-For") or None, remote_addr)
+        ip = self.client_ip(headers, remote_addr)
         if not self.limiter.allow(ip):
             raise HttpError(429, "rate limit exceeded, retry later")
 

@@ -19,7 +19,7 @@ def _fastapi_client(config):
 
     app = fastapi.FastAPI()
     app.include_router(mw.create_fastapi_router(config))
-    return TestClient(app)
+    return TestClient(app, client=("127.0.0.1", 50000))
 
 
 def _starlette_client(config):
@@ -30,7 +30,7 @@ def _starlette_client(config):
 
     # The standalone app is mount-relative; mount it under base_path like a host app would.
     host = Starlette(routes=[Mount(config.base_path, app=mw.create_starlette_app(config))])
-    return TestClient(host)
+    return TestClient(host, client=("127.0.0.1", 50000))
 
 
 @pytest.fixture(params=["fastapi", "starlette"])

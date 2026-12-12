@@ -77,7 +77,10 @@ def test_cors_empty_origin_means_wildcard():
 
 def test_client_ip_ignores_port_and_honours_forwarded_for():
     assert mw.client_ip(None, "198.51.100.7:4444") == "198.51.100.7"
-    assert mw.client_ip("203.0.113.5, 10.0.0.1", "198.51.100.7:4444") == "203.0.113.5"
+    # Public peer is untrusted: forged X-Forwarded-For is ignored.
+    assert mw.client_ip("203.0.113.5, 10.0.0.1", "198.51.100.7:4444") == "198.51.100.7"
+    # Private/loopback peer is trusted: X-Forwarded-For is walked right-to-left.
+    assert mw.client_ip("203.0.113.5, 10.0.0.1", "10.0.0.2:4444") == "203.0.113.5"
     assert mw.client_ip(None, "198.51.100.7") == "198.51.100.7"
     assert mw.client_ip(None, "[::1]:5000") == "::1"
     assert mw.client_ip(None, "::1") == "::1"
