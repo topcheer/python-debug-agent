@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import InitVar, dataclass, field
 
 _TRUE_VALUES = {"1", "t", "true", "yes", "on"}
@@ -20,6 +21,9 @@ TOOL_RESULT_MAX_CHARS_ENV = "DEBUG_AGENT_TOOL_RESULT_MAX_CHARS"
 DEFAULT_TOOL_RESULT_MAX_CHARS = 12000
 MIN_TOOL_RESULT_MAX_CHARS = 1000
 MAX_TOOL_RESULT_MAX_CHARS = 100000
+# The budget is an integer only when it is exactly an optional sign and ASCII digits
+# (shared M6 ruling): no trimming, no underscores, no non-ASCII digits.
+_INTEGER_RE = re.compile(r"[+-]?[0-9]+")
 
 
 def normalize_metrics_interval(seconds: int) -> int:
@@ -67,15 +71,13 @@ def tool_timeout_from_env() -> int:
 def tool_result_max_chars_from_env() -> int:
     """Read ``DEBUG_AGENT_TOOL_RESULT_MAX_CHARS``, clamped to 1000..100000.
 
-    Unset or not a number -> 12000; below 1000 -> 1000; above 100000 -> 100000.
+    Unset, empty, or anything but ``[+-]?[0-9]+`` (never trimmed) -> 12000;
+    an integer below 1000 -> 1000, above 100000 -> 100000.
     """
     raw = os.getenv(TOOL_RESULT_MAX_CHARS_ENV)
-    if raw is None or not raw.strip():
+    if raw is None or not _INTEGER_RE.fullmatch(raw):
         return DEFAULT_TOOL_RESULT_MAX_CHARS
-    stripped = raw.strip()
-    if not stripped.lstrip("+-").isdigit():
-        return DEFAULT_TOOL_RESULT_MAX_CHARS  # only a plain integer counts as a number
-    value = int(stripped)
+    value = int(raw)
     if value < MIN_TOOL_RESULT_MAX_CHARS:
         return MIN_TOOL_RESULT_MAX_CHARS
     if value > MAX_TOOL_RESULT_MAX_CHARS:

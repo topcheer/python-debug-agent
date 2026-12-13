@@ -21,7 +21,9 @@ valid JSON. The rules are shared verbatim with the other language agents:
    ``{"result": "...", "truncated": true}``. A list nested directly in a list
    (no field name) becomes ``{"items": [...], "items_truncated": N}``.
 4. If no round fits, the fallback is ``{"error": "result too large", "chars": N,
-   "preview": "..."}`` and never half a JSON document.
+   "preview": "..."}`` and never half a JSON document. When escaping makes the
+   fallback exceed the budget, the preview is halved and rebuilt until it fits
+   (the loop every language agent shares).
 5. The tool's own ``truncated`` / ``<field>_truncated`` keys lose against the
    formatter's values (whatever the key order), but only when something was
    actually trimmed.
@@ -158,36 +160,26 @@ def _shape_top_level(result: Any, keep: int) -> tuple[Any, bool]:
 
 
 def _fallback(original: str, budget: int) -> str:
-    """``{"error": "result too large", ...}`` whose preview keeps the object within budget."""
+    """``{"error": "result too large", ...}`` that never exceeds the budget.
+
+    The preview starts at 2000 characters (``budget - 400`` below a 2400 budget).
+    Escape-heavy content (quotes, backslashes, control characters) grows when the
+    preview is serialized again; then the preview length is halved and the object
+    rebuilt until it fits. Every language agent runs this same loop, so all six
+    produce the same preview for the same input.
+    """
     preview_chars = FALLBACK_PREVIEW_CHARS
     if budget < FALLBACK_PREVIEW_CHARS + FALLBACK_PREVIEW_RESERVE:
         preview_chars = budget - FALLBACK_PREVIEW_RESERVE
-    preview_chars = max(0, preview_chars)
-
-    def build(n: int) -> str:
-        return json.dumps(
-            {"error": "result too large", "chars": len(original), "preview": original[:n] + TRUNCATION_MARKER},
+    while True:
+        preview_chars = max(preview_chars, 0)
+        text = json.dumps(
+            {"error": "result too large", "chars": len(original), "preview": original[:preview_chars] + TRUNCATION_MARKER},
             ensure_ascii=False,
         )
-
-    text = build(preview_chars)
-    if len(text) <= budget:
-        return text
-
-    # Escape-heavy content (quotes, backslashes, control characters) grows when the
-    # preview is serialized again. The serialized length grows monotonically with the
-    # prefix, so bisect for the longest prefix that keeps the fallback within budget.
-    best = build(0)
-    lo, hi = 0, preview_chars
-    while lo <= hi:
-        mid = (lo + hi) // 2
-        candidate = build(mid)
-        if len(candidate) <= budget:
-            best = candidate
-            lo = mid + 1
-        else:
-            hi = mid - 1
-    return best
+        if len(text) <= budget or preview_chars == 0:
+            return text
+        preview_chars //= 2
 
 
 def format_tool_result(result: Any, max_chars: int, *, default: DefaultHook | None = None) -> str:

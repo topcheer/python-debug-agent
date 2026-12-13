@@ -266,15 +266,32 @@ def test_fallback_with_budget_1000_uses_budget_minus_400_preview():
     assert parsed["preview"] == original[:600] + ELLIPSIS
 
 
-def test_budget_1000_really_bounds_output_even_for_escape_heavy_content():
+def test_fallback_preview_is_halved_until_it_fits_like_every_other_agent():
     noisy = {f"k{i:02d}": '"' * 1900 for i in range(10)}  # every quote escapes to \" on the wire
+    original = dumps(noisy)
+
+    # The shared loop (m6-rules.md rule 7): start from budget - 400 and, while the
+    # fallback object still exceeds the budget, halve the preview and rebuild.
+    n = 1000 - 400
+    while True:
+        n = max(n, 0)
+        shared = json.dumps(
+            {"error": "result too large", "chars": len(original), "preview": original[:n] + ELLIPSIS},
+            ensure_ascii=False,
+        )
+        if len(shared) <= 1000 or n == 0:
+            break
+        n //= 2
+    shared_preview = json.loads(shared)["preview"]
+    assert len(shared_preview) < 601  # escaping really did force at least one halving
+
     out = fmt(noisy, 1000)
     parsed = json.loads(out)
     assert len(out) <= 1000
-    assert parsed["error"] == "result too large"
-    assert parsed["chars"] == len(dumps(noisy))
-    assert parsed["preview"].endswith(ELLIPSIS)
+    assert parsed == {"error": "result too large", "chars": len(original), "preview": shared_preview}
 
+
+def test_budget_1000_really_bounds_trimmed_output():
     trimmed = fmt({"rows": _rows(100, 80)}, 1000)
     parsed_trimmed = json.loads(trimmed)
     assert len(trimmed) <= 1000
@@ -314,26 +331,43 @@ def test_default_hook_for_non_serializable_objects_is_kept():
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
+        # Integers are clamped to 1000..100000.
         ("100", 1000),
-        ("999999", 100000),
-        ("abc", 12000),
-        ("12.5", 12000),
-        ("1_000", 12000),  # Python's int() would accept the underscore; only a plain integer is a number
-        ("", 12000),
-        ("   ", 12000),
-        ("+7000", 7000),
         ("0", 1000),
         ("-5", 1000),
+        ("+500", 1000),
+        ("0500", 1000),
         ("5000", 5000),
+        ("+7000", 7000),
         ("1000", 1000),
         ("100000", 100000),
-        ("  2500  ", 2500),
+        ("999999", 100000),
+        # Anything else is not an integer: the default (leader's ruling, m6-rules.md rule 1).
+        ("abc", 12000),
+        ("12.5", 12000),
+        ("1500.7", 12000),
+        ("1.0", 12000),
+        ("1e3", 12000),
+        ("1_000", 12000),
+        (" 500 ", 12000),
+        ("  2500  ", 12000),
+        ("", 12000),
+        ("   ", 12000),
+        ("++5", 12000),
+        ("--5", 12000),
+        ("\u00b2", 12000),  # superscript two: isdigit() is True but int() rejects it
+        ("\uff11\uff12\uff13", 12000),  # fullwidth digits are not ASCII digits
+        ("\u0661\u0662\u0663", 12000),  # Arabic-Indic digits are not ASCII digits
+        (None, 12000),
     ],
 )
-def test_env_parsing_is_clamped(monkeypatch, raw, expected):
-    monkeypatch.setenv("DEBUG_AGENT_TOOL_RESULT_MAX_CHARS", raw)
+def test_env_parsing_follows_the_shared_integer_ruling(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("DEBUG_AGENT_TOOL_RESULT_MAX_CHARS", raising=False)
+    else:
+        monkeypatch.setenv("DEBUG_AGENT_TOOL_RESULT_MAX_CHARS", raw)
     assert config_module.tool_result_max_chars_from_env() == expected, raw
-    assert AgentConfig.from_env().tool_result_max_chars == expected, raw
+    assert AgentConfig.from_env().tool_result_max_chars == expected, raw  # must not raise either
 
 
 def test_env_unset_and_defaults(monkeypatch):
