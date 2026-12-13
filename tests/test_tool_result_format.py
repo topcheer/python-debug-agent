@@ -211,22 +211,29 @@ def test_top_level_list_and_string_wrappers_and_scalars_untouched():
     assert fmt(None, 1000) == "null"
 
 
-def test_top_level_list_with_only_inner_trims_is_wrapped_to_carry_truncated():
+def test_top_level_list_with_only_inner_trims_is_wrapped_without_items_truncated():
     result = ["short", "y" * 5000, "z" * 5000]
     out = fmt(result, 6000)
-    assert json.loads(out) == {
+    parsed = json.loads(out)
+    # Nothing omitted at this level, but strings inside were trimmed: the wrapper
+    # carries "truncated": true and NO items_truncated key (shared M6 rule 5).
+    assert parsed == {
         "items": ["short", "y" * 2000 + suffix(5000), "z" * 2000 + suffix(5000)],
-        "items_truncated": 0,
         "truncated": True,
     }
+    assert "items_truncated" not in parsed
+    assert list(parsed) == ["items", "truncated"]
 
 
 def test_formatter_keys_win_over_the_tools_own_keys_only_when_trimming():
-    result = {"rows": _rows(100, 120), "rows_truncated": 999, "truncated": "custom"}
-    assert len(dumps(result)) > 12000
-    parsed = json.loads(fmt(result, 12000))
-    assert parsed["rows_truncated"] == 80
-    assert parsed["truncated"] is True
+    # The formatter's value wins whatever the key order in the tool's own result.
+    stale_after = {"rows": _rows(100, 120), "rows_truncated": "stale"}
+    stale_before = {"rows_truncated": "stale", "truncated": False, "rows": _rows(100, 120)}
+    for result in (stale_after, stale_before):
+        assert len(dumps(result)) > 12000
+        parsed = json.loads(fmt(result, 12000))
+        assert parsed["rows_truncated"] == 80
+        assert parsed["truncated"] is True
 
     untouched = {"truncated": "custom", "rows_truncated": 7, "x": 1}
     assert json.loads(fmt(untouched, 12000)) == untouched

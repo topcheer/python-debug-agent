@@ -14,15 +14,17 @@ valid JSON. The rules are shared verbatim with the other language agents:
      followed by ``\\u2026 [truncated, total N chars]`` (keys are never trimmed);
    - a dict or list at level 7 or deeper (the top-level container is level 1)
      becomes the string ``[object, depth limit]``.
-3. Top level: a trimmed dict carries ``"truncated": true``; a trimmed list
-   becomes ``{"items": [...], "items_truncated": N, "truncated": true}``; a
-   long top-level string becomes ``{"result": "...", "truncated": true}``. A
-   list nested directly in a list (no field name) becomes
-   ``{"items": [...], "items_truncated": N}``.
+3. Top level: a trimmed dict carries ``"truncated": true``; a top-level list with
+   omitted items becomes ``{"items": [...], "items_truncated": N, "truncated": true}"`
+   and with nothing omitted but something trimmed inside ``{"items": [...],
+   "truncated": true}`` (no ``items_truncated``); a long top-level string becomes
+   ``{"result": "...", "truncated": true}``. A list nested directly in a list
+   (no field name) becomes ``{"items": [...], "items_truncated": N}``.
 4. If no round fits, the fallback is ``{"error": "result too large", "chars": N,
    "preview": "..."}`` and never half a JSON document.
 5. The tool's own ``truncated`` / ``<field>_truncated`` keys lose against the
-   formatter's values, but only when something was actually trimmed.
+   formatter's values (whatever the key order), but only when something was
+   actually trimmed.
 
 The budget is measured in characters (``len`` of the final string), never
 bytes, and the tool's result object is never mutated.
@@ -142,9 +144,10 @@ def _shape_top_level(result: Any, keep: int) -> tuple[Any, bool]:
         if omitted is not None:
             return {"items": shaped, "items_truncated": omitted, "truncated": True}, True
         if trimmed:
-            # Nothing dropped at this level, but something below was: wrap the list
-            # so the top level can still carry "truncated": true.
-            return {"items": shaped, "items_truncated": 0, "truncated": True}, True
+            # Nothing omitted at this level, but something below was: wrap the list so
+            # the top level can carry "truncated": true. No items_truncated key, since
+            # no item was omitted here.
+            return {"items": shaped, "truncated": True}, True
         return shaped, False
 
     if isinstance(result, str) and len(result) > STRING_TRIM_THRESHOLD:
