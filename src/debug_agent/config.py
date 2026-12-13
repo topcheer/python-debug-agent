@@ -16,6 +16,10 @@ METRICS_INTERVAL_ENV = "DEBUG_AGENT_METRICS_INTERVAL_SECONDS"
 TRUSTED_PROXIES_ENV = "DEBUG_AGENT_TRUSTED_PROXIES"
 TOOL_TIMEOUT_ENV = "DEBUG_AGENT_TOOL_TIMEOUT_SECONDS"
 DEFAULT_TOOL_TIMEOUT_SECONDS = 30
+TOOL_RESULT_MAX_CHARS_ENV = "DEBUG_AGENT_TOOL_RESULT_MAX_CHARS"
+DEFAULT_TOOL_RESULT_MAX_CHARS = 12000
+MIN_TOOL_RESULT_MAX_CHARS = 1000
+MAX_TOOL_RESULT_MAX_CHARS = 100000
 
 
 def normalize_metrics_interval(seconds: int) -> int:
@@ -58,6 +62,25 @@ def tool_timeout_from_env() -> int:
     except ValueError:
         return DEFAULT_TOOL_TIMEOUT_SECONDS
     return value if value > 0 else DEFAULT_TOOL_TIMEOUT_SECONDS
+
+
+def tool_result_max_chars_from_env() -> int:
+    """Read ``DEBUG_AGENT_TOOL_RESULT_MAX_CHARS``, clamped to 1000..100000.
+
+    Unset or not a number -> 12000; below 1000 -> 1000; above 100000 -> 100000.
+    """
+    raw = os.getenv(TOOL_RESULT_MAX_CHARS_ENV)
+    if raw is None or not raw.strip():
+        return DEFAULT_TOOL_RESULT_MAX_CHARS
+    stripped = raw.strip()
+    if not stripped.lstrip("+-").isdigit():
+        return DEFAULT_TOOL_RESULT_MAX_CHARS  # only a plain integer counts as a number
+    value = int(stripped)
+    if value < MIN_TOOL_RESULT_MAX_CHARS:
+        return MIN_TOOL_RESULT_MAX_CHARS
+    if value > MAX_TOOL_RESULT_MAX_CHARS:
+        return MAX_TOOL_RESULT_MAX_CHARS
+    return value
 
 
 def _env_int(key: str, default: int) -> int:
@@ -190,6 +213,11 @@ class AgentConfig:
     # Individual tools may declare their own override (e.g. 120s for heap snapshots).
     tool_timeout_seconds: int = DEFAULT_TOOL_TIMEOUT_SECONDS
 
+    # Character budget for the final string of a tool result, measured after
+    # redaction (DEBUG_AGENT_TOOL_RESULT_MAX_CHARS, clamped to 1000..100000).
+    # Results within budget are returned unchanged; larger ones are trimmed by shape.
+    tool_result_max_chars: int = DEFAULT_TOOL_RESULT_MAX_CHARS
+
     llm: LLMConfig = field(default_factory=LLMConfig)
 
     def __post_init__(self, api_key: str):
@@ -213,6 +241,7 @@ class AgentConfig:
             enabled_file=os.getenv("DEBUG_AGENT_ENABLED_FILE", ""),
             trusted_proxies=os.getenv(TRUSTED_PROXIES_ENV, ""),
             tool_timeout_seconds=tool_timeout_from_env(),
+            tool_result_max_chars=tool_result_max_chars_from_env(),
             llm=LLMConfig(
                 base_url=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
                 api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", ""),

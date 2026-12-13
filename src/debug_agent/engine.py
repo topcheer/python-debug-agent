@@ -22,6 +22,7 @@ from debug_agent.redaction import redact_string, redact_value
 from debug_agent.runtime_switch import configure_runtime_switch
 from debug_agent.system_prompt_builder import SystemPromptBuilder
 from debug_agent.tool_registry import registry
+from debug_agent.tool_result_format import format_tool_result
 
 logger = logging.getLogger("debug_agent")
 
@@ -104,6 +105,7 @@ class DebugEngine:
         # are neither advertised to the LLM nor listed in the prompt.
         registry.set_allow_mutating_tools(config.allow_mutating_tools)
         registry.set_default_timeout(config.tool_timeout_seconds)
+        self.tool_result_max_chars = config.tool_result_max_chars
         _warn_if_unauthenticated(config)
 
         # Flight recorder: one metric sampler per process, started when the agent
@@ -217,17 +219,19 @@ class DebugEngine:
             batches.append((False, current_ro))
         return batches
 
-    @staticmethod
-    def _serialize_tool_result(result: Any) -> str:
+    def _serialize_tool_result(self, result: Any) -> str:
+        """Serialize one tool result for the tool message: redact (M3), then fit the
+        configured character budget by trimming the shape of the data (M6).
+
+        Shared by every path that writes a tool result: the serial path and the
+        concurrent read-only batches, on both the sync and the async engine.
+        """
         safe_result = redact_value(result)
-        result_str = json.dumps(
+        return format_tool_result(
             safe_result,
+            self.tool_result_max_chars,
             default=lambda obj: redact_string(str(obj)),
-            ensure_ascii=False,
         )
-        if len(result_str) > 12000:
-            result_str = result_str[:12000]
-        return result_str
 
     def _run_single_tool(self, tool_name: str, args: dict[str, Any]) -> str:
         try:
