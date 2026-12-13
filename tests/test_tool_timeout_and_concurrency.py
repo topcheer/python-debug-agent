@@ -215,12 +215,17 @@ def test_redis_in_tool_timeouts_and_samples_clamped(monkeypatch):
             return True
 
     try:
+        # Clamp check under a generous budget: how many fast PINGs complete must not
+        # depend on machine speed or load (a 0.15 s budget flaked under load).
+        monkeypatch.setattr(redis_inspector, "REDIS_LATENCY_TOTAL_BUDGET_SECONDS", 5.0)
         fast = _FastRedis()
         redis_inspector.register_redis_client("fast", fast)
         lat = registry.execute("get_redis_latency", {"samples": 500})
         assert fast.pings == 50  # clamped to max 50
         assert lat["clients"][0]["samples"] == 50
 
+        # A hanging client under a tight total budget: no sample succeeds, at least one error.
+        monkeypatch.setattr(redis_inspector, "REDIS_LATENCY_TOTAL_BUDGET_SECONDS", 0.15)
         redis_inspector._registered_redis_clients.clear()
         redis_inspector.register_redis_client("hang", _HangingRedis())
         info_res = registry.execute("get_redis_info", {})
