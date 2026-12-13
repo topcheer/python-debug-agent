@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from debug_agent import inspectors  # noqa: F401 — registers the built-in tools
 from debug_agent.tool_registry import ToolDefinition, ToolParam, registry
+from debug_agent.tool_timeout import ToolContext
 
 
 def _register(name, func):
@@ -119,7 +120,9 @@ def test_kwargs_and_ctx_are_not_validated():
 
     name = _bind_tool("test_bind_kwargs", tool)
     # ctx is reserved for a call-context object and **kwargs forwards whatever the model sent.
-    assert registry.execute(name, {"anything": 1}) == {"rest": {"anything": 1}, "ctx": None}
+    res = registry.execute(name, {"anything": 1})
+    assert res["rest"] == {"anything": 1}
+    assert isinstance(res["ctx"], ToolContext)
 
 
 def test_schema_describes_inline_toolparam():

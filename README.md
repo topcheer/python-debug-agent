@@ -523,6 +523,7 @@ def check_redis():
 | `DEBUG_AGENT_METRICS_INTERVAL_SECONDS` | `10` | Seconds between flight-recorder samples for `get_metric_trends` / `get_metric_history`; `0` disables sampling, other values outside `1..3600` fall back to `10`; 720 samples are kept |
 | `DEBUG_AGENT_ALLOW_MUTATING_TOOLS` | `false` | Opt in to tools with side effects: `trigger_gc`, `set_log_level`, `clear_cache`, `run_scheduled_job_now`, and non-GET/HEAD/OPTIONS requests through `test_endpoint` / `batch_test_endpoints` |
 | `DEBUG_AGENT_ENDPOINT_ALLOWED_HOSTS` | *(empty)* | Comma-separated extra hosts `test_endpoint` / `batch_test_endpoints` may target (exact host, case-insensitive). Loopback is always allowed; everything else is rejected |
+| `DEBUG_AGENT_TOOL_TIMEOUT_SECONDS` | `30` | Default per-tool timeout backstop in seconds; a timed-out call returns `{"error": "tool '<name>' timed out after <N> seconds"}` without blocking the turn or growing threads unboundedly (bounded worker pool). Heavy tools declare higher overrides (e.g. `take_heap_snapshot`: 120 s) |
 
 ### Troubleshooting is read-only by default
 
@@ -539,6 +540,12 @@ available by default. After upgrading they are hidden from the model and refused
 with a `disabled` error; calls with `POST`/`PUT`/`PATCH`/`DELETE` through the
 endpoint-testing tools are refused in the same way. Set
 `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true` to restore the previous behaviour.
+
+### Tool timeouts, parameter caps, and concurrency
+
+- **Registry backstop**: every tool invocation runs on a bounded daemon worker pool (16 workers) with a deadline (`DEBUG_AGENT_TOOL_TIMEOUT_SECONDS`, default 30 s; `take_heap_snapshot` overrides to 120 s). Cooperative tools receive a `ToolContext` cancel event and remaining deadline; un-cancellable stuck tools return a structured timeout error immediately and are rejected cleanly once the worker pool saturates so threads never grow without bound. On ASGI mounts (FastAPI/Starlette), async execution and SSE streaming do not block the event loop.
+- **In-tool timeouts & clamped parameters**: `test_endpoint` uses 5 s connect / 10 s read / max 30 s total; `batch_test_endpoints` caps at 20 entries and a 25 s total budget; `get_redis_info` / `get_redis_config` cap at 5 s and `get_redis_latency` clamps `samples` to `1..50` with a 10 s total budget; `get_health_status` / `get_health_detail`, `get_migration_*`, `evaluate_flag`, and `get_active_sessions` host callbacks cap at 5 s; `get_celery_queues` / `get_celery_workers` cap broker inspect calls at 3 s; `start_cpu_profile` clamps `duration_seconds` to `1..120`; `get_top_functions` / `get_object_counts` / `get_tracemalloc_stats` clamp `limit` to `1..200`; `trigger_gc` enforces a 10 s cooldown; `get_dns_info` caps at 5 s and `get_tcp_connection_states` (`netstat`) at 2 s.
+- **Concurrency**: when the model emits multiple tool calls in a single turn, contiguous read-only calls run concurrently (up to 4 at a time) with results returned in exact call order, while mutating calls (including non-safe HTTP methods on endpoint tools) run strictly serially.
 
 ### Switching the agent on and off at runtime
 

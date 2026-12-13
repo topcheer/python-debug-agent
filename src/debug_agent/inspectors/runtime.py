@@ -12,6 +12,21 @@ from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
 
+GC_COOLDOWN_SECONDS = 10.0
+_gc_lock = threading.Lock()
+_last_gc_at: float | None = None
+
+
+def _gc_clock() -> float:
+    return time.monotonic()
+
+
+def reset_gc_cooldown() -> None:
+    """Reset the trigger_gc cooldown timestamp (for tests)."""
+    global _last_gc_at
+    with _gc_lock:
+        _last_gc_at = None
+
 
 @debug_tool("get_gc_stats", "Get garbage collector statistics: collection counts per generation")
 def get_gc_stats() -> dict:
@@ -57,9 +72,18 @@ def get_memory_summary() -> dict:
     mutating=True,
 )
 def trigger_gc() -> dict:
-    before = len(gc.get_objects())
-    collected = gc.collect()
-    after = len(gc.get_objects())
+    global _last_gc_at
+    with _gc_lock:
+        now = _gc_clock()
+        if _last_gc_at is not None and (now - _last_gc_at) < GC_COOLDOWN_SECONDS:
+            wait = round(GC_COOLDOWN_SECONDS - (now - _last_gc_at), 1)
+            return {
+                "error": f"trigger_gc is on cooldown ({GC_COOLDOWN_SECONDS:g}s between runs; retry in {wait}s)"
+            }
+        _last_gc_at = now
+        before = len(gc.get_objects())
+        collected = gc.collect()
+        after = len(gc.get_objects())
     return {
         "objects_before": before,
         "objects_collected": collected,

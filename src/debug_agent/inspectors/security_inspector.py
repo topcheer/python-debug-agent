@@ -17,6 +17,9 @@ from typing import Any
 
 from debug_agent.redaction import hash_identifier, is_sensitive_key, redact_string, redact_value
 from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_timeout import ToolTimeoutError, run_io_with_timeout
+
+SESSION_STORE_TIMEOUT_SECONDS = 5.0
 
 
 # ─── Registration registries ──────────────────────────────────────────────────
@@ -107,11 +110,15 @@ def _query_session_store(name: str, store: Any) -> list[dict] | dict:
     # Callable returning a list of sessions
     if callable(store):
         try:
-            result = store()
+            result = run_io_with_timeout(
+                store, SESSION_STORE_TIMEOUT_SECONDS, label=f"session store '{name}'"
+            )
             if isinstance(result, list):
                 return [_sanitize_session_entry(item) for item in result]
             if isinstance(result, dict) and "sessions" in result:
                 return [_sanitize_session_entry(item) for item in result["sessions"]]
+        except ToolTimeoutError as exc:
+            return {"name": name, "error": str(exc)}
         except Exception:
             pass
 
@@ -120,7 +127,12 @@ def _query_session_store(name: str, store: Any) -> list[dict] | dict:
         fn = getattr(store, method, None)
         if callable(fn):
             try:
-                return [_sanitize_session_entry(item) for item in fn()]
+                items = run_io_with_timeout(
+                    fn, SESSION_STORE_TIMEOUT_SECONDS, label=f"session store '{name}.{method}'"
+                )
+                return [_sanitize_session_entry(item) for item in items]
+            except ToolTimeoutError as exc:
+                return {"name": name, "error": str(exc)}
             except Exception:
                 continue
 

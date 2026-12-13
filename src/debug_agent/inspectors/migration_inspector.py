@@ -22,6 +22,9 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_timeout import ToolTimeoutError, run_io_with_timeout
+
+MIGRATION_TIMEOUT_SECONDS = 5.0
 
 
 # ─── Registration ──────────────────────────────────────────────────────────────
@@ -111,10 +114,18 @@ def _detect_alembic_pending() -> list[str]:
         if not sql_url:
             return []
 
-        engine = create_engine(sql_url)
-        with engine.connect() as conn:
-            ctx = MigrationContext.configure(conn)
-            current_rev = ctx.get_current_revision()
+        def _query_alembic() -> str | None:
+            engine = create_engine(sql_url)
+            try:
+                with engine.connect() as conn:
+                    ctx = MigrationContext.configure(conn)
+                    return ctx.get_current_revision()
+            finally:
+                engine.dispose()
+
+        current_rev = run_io_with_timeout(
+            _query_alembic, MIGRATION_TIMEOUT_SECONDS, label="Alembic migration query"
+        )
 
         if current_rev is None:
             return [rev.revision for rev in script_dir.walk_revisions()]
@@ -140,7 +151,9 @@ def _detect_django() -> dict[str, Any] | None:
         connection = connections[DEFAULT_DB_ALIAS]
         recorder = MigrationRecorder(connection)
 
-        applied = recorder.applied_migrations()  # dict: (app, name) -> Migration
+        applied = run_io_with_timeout(
+            recorder.applied_migrations, MIGRATION_TIMEOUT_SECONDS, label="Django migration query"
+        )  # dict: (app, name) -> Migration
         history = [
             {
                 "app": app,
@@ -175,13 +188,17 @@ def _detect_django() -> dict[str, Any] | None:
 def get_migration_status() -> dict:
     if _migration_provider is not None:
         try:
-            data = _migration_provider()
+            data = run_io_with_timeout(
+                _migration_provider, MIGRATION_TIMEOUT_SECONDS, label="Migration provider"
+            )
             return {
                 "source": data.get("source", "custom"),
                 "current_version": data.get("current_version"),
                 "applied_count": len(data.get("history", [])),
                 "pending_count": len(data.get("pending", [])),
             }
+        except ToolTimeoutError as exc:
+            return {"error": str(exc)}
         except Exception as exc:
             return {"error": f"Migration provider raised: {exc}"}
 
@@ -224,13 +241,17 @@ def get_migration_status() -> dict:
 def get_pending_migrations() -> dict:
     if _migration_provider is not None:
         try:
-            data = _migration_provider()
+            data = run_io_with_timeout(
+                _migration_provider, MIGRATION_TIMEOUT_SECONDS, label="Migration provider"
+            )
             pending = data.get("pending", [])
             return {
                 "source": data.get("source", "custom"),
                 "count": len(pending),
                 "pending": pending,
             }
+        except ToolTimeoutError as exc:
+            return {"error": str(exc)}
         except Exception as exc:
             return {"error": f"Migration provider raised: {exc}"}
 
@@ -270,7 +291,9 @@ def get_migration_history(
     effective_limit = limit if isinstance(limit, int) else 0
     if _migration_provider is not None:
         try:
-            data = _migration_provider()
+            data = run_io_with_timeout(
+                _migration_provider, MIGRATION_TIMEOUT_SECONDS, label="Migration provider"
+            )
             history = list(data.get("history", []))
             if effective_limit:
                 history = history[:effective_limit]
@@ -279,6 +302,8 @@ def get_migration_history(
                 "count": len(history),
                 "history": history,
             }
+        except ToolTimeoutError as exc:
+            return {"error": str(exc)}
         except Exception as exc:
             return {"error": f"Migration provider raised: {exc}"}
 

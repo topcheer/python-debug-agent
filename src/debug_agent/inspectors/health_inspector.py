@@ -16,6 +16,9 @@ import time
 from typing import Any, Callable
 
 from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_timeout import ToolTimeoutError, run_io_with_timeout
+
+HEALTH_CHECK_TIMEOUT_SECONDS = 5.0
 
 
 # ─── Registration ─────────────────────────────────────────────────────────────
@@ -42,7 +45,7 @@ _VALID_STATUSES = {"UP", "DOWN", "DEGRADED"}
 def _run_check(name: str, fn: Callable[..., Any]) -> dict:
     start = time.time()
     try:
-        result = fn()
+        result = run_io_with_timeout(fn, HEALTH_CHECK_TIMEOUT_SECONDS, label=f"health check '{name}'")
         elapsed_ms = round((time.time() - start) * 1000, 2)
 
         if isinstance(result, dict):
@@ -65,6 +68,14 @@ def _run_check(name: str, fn: Callable[..., Any]) -> dict:
             status = "DOWN"
         return {"name": name, "status": status, "latency_ms": elapsed_ms}
 
+    except ToolTimeoutError as exc:
+        elapsed_ms = round((time.time() - start) * 1000, 2)
+        return {
+            "name": name,
+            "status": "DOWN",
+            "latency_ms": elapsed_ms,
+            "error": str(exc),
+        }
     except Exception as exc:
         elapsed_ms = round((time.time() - start) * 1000, 2)
         return {

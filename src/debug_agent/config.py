@@ -14,6 +14,8 @@ DEFAULT_METRICS_INTERVAL_SECONDS = 10
 MAX_METRICS_INTERVAL_SECONDS = 3600
 METRICS_INTERVAL_ENV = "DEBUG_AGENT_METRICS_INTERVAL_SECONDS"
 TRUSTED_PROXIES_ENV = "DEBUG_AGENT_TRUSTED_PROXIES"
+TOOL_TIMEOUT_ENV = "DEBUG_AGENT_TOOL_TIMEOUT_SECONDS"
+DEFAULT_TOOL_TIMEOUT_SECONDS = 30
 
 
 def normalize_metrics_interval(seconds: int) -> int:
@@ -44,6 +46,18 @@ def metrics_interval_from_env() -> int:
     except ValueError:
         return DEFAULT_METRICS_INTERVAL_SECONDS
     return normalize_metrics_interval(value)
+
+
+def tool_timeout_from_env() -> int:
+    """Read ``DEBUG_AGENT_TOOL_TIMEOUT_SECONDS``; unset, invalid, or <= 0 -> 30."""
+    raw = os.getenv(TOOL_TIMEOUT_ENV)
+    if not raw:
+        return DEFAULT_TOOL_TIMEOUT_SECONDS
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return DEFAULT_TOOL_TIMEOUT_SECONDS
+    return value if value > 0 else DEFAULT_TOOL_TIMEOUT_SECONDS
 
 
 def _env_int(key: str, default: int) -> int:
@@ -172,6 +186,10 @@ class AgentConfig:
     # are trusted by default; public reverse proxies must be listed here.
     trusted_proxies: str = ""
 
+    # Per-tool timeout backstop in seconds (DEBUG_AGENT_TOOL_TIMEOUT_SECONDS).
+    # Individual tools may declare their own override (e.g. 120s for heap snapshots).
+    tool_timeout_seconds: int = DEFAULT_TOOL_TIMEOUT_SECONDS
+
     llm: LLMConfig = field(default_factory=LLMConfig)
 
     def __post_init__(self, api_key: str):
@@ -194,6 +212,7 @@ class AgentConfig:
             runtime_toggle=_env_bool("DEBUG_AGENT_RUNTIME_TOGGLE", False),
             enabled_file=os.getenv("DEBUG_AGENT_ENABLED_FILE", ""),
             trusted_proxies=os.getenv(TRUSTED_PROXIES_ENV, ""),
+            tool_timeout_seconds=tool_timeout_from_env(),
             llm=LLMConfig(
                 base_url=os.getenv("LLM_BASE_URL", "https://open.bigmodel.cn/api/coding/paas/v4"),
                 api_key=os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY", ""),

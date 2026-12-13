@@ -12,6 +12,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
+from debug_agent.tool_timeout import run_io_with_timeout
+
+JOB_CALLBACK_TIMEOUT_SECONDS = 10.0
 
 
 # ─── Registration ─────────────────────────────────────────────────────────────
@@ -224,7 +227,11 @@ def run_scheduled_job_now(
             "error": f"Job '{job_name}' has no callable attached (metadata-only registration)",
         }
     try:
-        result = run_job(job_name)
+        result = run_io_with_timeout(
+            lambda: run_job(job_name),
+            JOB_CALLBACK_TIMEOUT_SECONDS,
+            label=f"scheduled job '{job_name}'",
+        )
         return {"job_name": job_name, "status": "success", "result": str(result)}
     except Exception as exc:
         return {"job_name": job_name, "status": "failed", "error": str(exc)}

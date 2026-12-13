@@ -27,6 +27,7 @@ from debug_agent.tool_registry import (
     is_safe_http_method,
     mutating_tools_allowed,
 )
+from debug_agent.tool_timeout import current_tool_context, remaining_tool_timeout
 
 # ─── Target validation (SSRF guard) ──────────────────────────────────────────
 
@@ -42,10 +43,14 @@ ERR_TARGET_REJECTED = (
 )
 
 # Response body read cap (prevents unbounded buffering of huge or streaming
-# responses) and timeout bounds (prevents None / <= 0 / runaway timeouts).
+# responses) and timeout/batch bounds (prevents None / <= 0 / runaway waits).
 MAX_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MiB
 DEFAULT_TIMEOUT = 10.0
+CONNECT_TIMEOUT = 5.0
+READ_TIMEOUT = 10.0
 MAX_TIMEOUT = 30.0
+MAX_BATCH_TESTS = 20
+BATCH_TOTAL_BUDGET_SECONDS = 25.0
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -142,13 +147,18 @@ def _make_request(
     if rejected is not None:
         return rejected
 
-    effective_timeout = _normalize_timeout(timeout)
+    effective_timeout = remaining_tool_timeout(_normalize_timeout(timeout))
 
     # Prefer httpx if available
     try:
         import httpx  # type: ignore
 
-        kwargs: dict[str, Any] = {"timeout": effective_timeout}
+        httpx_timeout = httpx.Timeout(
+            timeout=effective_timeout,
+            connect=min(CONNECT_TIMEOUT, effective_timeout),
+            read=min(READ_TIMEOUT, effective_timeout),
+        )
+        kwargs: dict[str, Any] = {"timeout": httpx_timeout}
         if body is not None:
             kwargs["json"] = body
         if headers:
@@ -220,7 +230,7 @@ def _make_request(
 
     start = time.time()
     try:
-        with opener.open(req, timeout=effective_timeout) as resp:
+        with opener.open(req, timeout=min(READ_TIMEOUT, effective_timeout)) as resp:
             elapsed_ms = round((time.time() - start) * 1000, 2)
             raw = resp.read(MAX_RESPONSE_BYTES + 1)
             truncated = len(raw) > MAX_RESPONSE_BYTES
@@ -387,11 +397,15 @@ def batch_test_endpoints(
         }
     url = base_url if base_url is not None else _resolve_base_url()
     allow_unsafe = mutating_tools_allowed()
+    capped_tests = tests[:MAX_BATCH_TESTS]
+    budget_seconds = remaining_tool_timeout(BATCH_TOTAL_BUDGET_SECONDS)
+    deadline = time.monotonic() + budget_seconds
+    ctx = current_tool_context()
     results: list[dict[str, Any]] = []
     passed = 0
     failed = 0
 
-    for test in tests:
+    for test in capped_tests:
         if not isinstance(test, dict):
             results.append({
                 "method": None,
@@ -408,7 +422,20 @@ def batch_test_endpoints(
         path = str(test.get("path") or "/")
         headers = test.get("headers")
         body = test.get("body")
-        timeout = _normalize_timeout(test.get("timeout", DEFAULT_TIMEOUT))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or (ctx is not None and ctx.is_cancelled()):
+            results.append({
+                "method": method,
+                "path": path,
+                "status": None,
+                "duration_ms": None,
+                "passed": False,
+                "assertions": None,
+                "error": f"batch budget exceeded ({BATCH_TOTAL_BUDGET_SECONDS:g}s)",
+            })
+            failed += 1
+            continue
+        timeout = min(_normalize_timeout(test.get("timeout", DEFAULT_TIMEOUT)), remaining)
 
         # Non-safe methods change state in the host app: read-only unless opted
         # in. Only this entry is refused; the remaining entries continue.
@@ -496,7 +523,7 @@ def batch_test_endpoints(
         })
 
     return {
-        "total": len(tests),
+        "total": len(capped_tests),
         "passed": passed,
         "failed": failed,
         "results": results,

@@ -31,6 +31,7 @@ the string annotation cannot see the locally imported class and the parameter
 degrades to a query parameter (422). ``Optional[...]`` keeps Python 3.9 support.
 """
 
+import asyncio
 import hmac
 import json
 import logging
@@ -334,6 +335,23 @@ class StreamingSseCallback(ChatCallback):
             event_type, data = item
             yield f"event: {event_type}\ndata: {data}\n\n"
 
+    async def astream(self) -> AsyncIterator[str]:
+        """Async generator for ASGI mounts (FastAPI/Starlette) that never blocks the event loop."""
+        loop = asyncio.get_running_loop()
+        deadline = time.monotonic() + 300.0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise queue.Empty()
+            try:
+                item = await loop.run_in_executor(None, self._queue.get, True, min(0.5, remaining))
+            except queue.Empty:
+                continue
+            if item is self._SENTINEL:
+                break
+            event_type, data = item
+            yield f"event: {event_type}\ndata: {data}\n\n"
+
 
 # ==================== FastAPI ====================
 
@@ -409,7 +427,7 @@ def create_fastapi_router(config: Optional[AgentConfig] = None):
 
         cb = StreamingSseCallback()
         start_engine_thread(engine, message, session_id, cb)
-        return StreamingResponse(cb.stream(), media_type="text/event-stream", headers=cors)
+        return StreamingResponse(cb.astream(), media_type="text/event-stream", headers=cors)
 
     @router.post("/api/clear")
     async def clear_conversation(request: Request):
@@ -518,7 +536,7 @@ def create_starlette_app(config: Optional[AgentConfig] = None):
 
         cb = StreamingSseCallback()
         start_engine_thread(engine, message, session_id, cb)
-        return StreamingResponse(cb.stream(), media_type="text/event-stream", headers=cors)
+        return StreamingResponse(cb.astream(), media_type="text/event-stream", headers=cors)
 
     async def clear(request):
         try:

@@ -14,6 +14,9 @@ from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
 # ─── Module-level state ───────────────────────────────────────────────────────
 
+MAX_PROFILE_DURATION_SECONDS = 120
+MAX_TOP_FUNCTIONS_LIMIT = 200
+
 _profiler: cProfile.Profile | None = None
 _last_stats: pstats.Stats | None = None
 _timer: threading.Timer | None = None
@@ -83,7 +86,7 @@ def start_cpu_profile(
         _profiler = cProfile.Profile()
         _profiler.enable()
 
-        duration = positive_int(duration_seconds, 10)
+        duration = min(positive_int(duration_seconds, 10), MAX_PROFILE_DURATION_SECONDS)
         _timer = threading.Timer(duration, _auto_stop)
         _timer.daemon = True
         _timer.start()
@@ -149,7 +152,7 @@ def get_top_functions(
     if _last_stats is None:
         return {"error": "No profiling data available. Run start_cpu_profile then stop_cpu_profile first."}
 
-    n = positive_int(limit, 20)
+    n = min(positive_int(limit, 20), MAX_TOP_FUNCTIONS_LIMIT)
     sb = sort_by if sort_by in ("cumulative", "self", "calls") else "cumulative"
 
     top = _extract_functions(_last_stats, n, sb)

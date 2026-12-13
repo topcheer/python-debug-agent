@@ -10,6 +10,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, get_type_hints
 
 from debug_agent.redaction import redact_string, redact_value
+from debug_agent.tool_timeout import (
+    ToolContext,
+    ToolSaturatedError,
+    ToolTimeoutError,
+    run_in_tool_pool,
+    run_in_tool_pool_async,
+    tool_timeout_from_env,
+)
 
 
 @dataclass
@@ -32,6 +40,8 @@ class ToolDefinition:
     # LLM (and /api/tools) and refused by ToolRegistry.execute unless
     # DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true. Same semantics as go-debug-agent.
     mutating: bool = False
+    # Optional per-tool timeout override in seconds (None = use registry default).
+    timeout_seconds: float | None = None
     _cached_schema: dict | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -86,7 +96,12 @@ class ToolDefinition:
         """Call the underlying function."""
         return self.func(**kwargs)
 
-    def bind_arguments(self, args: dict[str, Any] | None = None) -> dict[str, Any]:
+    def bind_arguments(
+        self,
+        args: dict[str, Any] | None = None,
+        *,
+        ctx: ToolContext | None = None,
+    ) -> dict[str, Any]:
         """Turn the arguments the LLM sent into the function's keyword arguments.
 
         Tools declare their parameters inline, ``limit: int = ToolParam("...", required=False,
@@ -102,7 +117,8 @@ class ToolDefinition:
             if param.kind in (pyinspect.Parameter.VAR_POSITIONAL, pyinspect.Parameter.VAR_KEYWORD):
                 continue  # *args / **kwargs: forwarded as-is
             if pname == "ctx":
-                kwargs.setdefault(pname, None)  # reserved for a call-context object, never an LLM argument
+                # Reserved for the internal ToolContext, never an LLM-supplied argument.
+                kwargs[pname] = ctx
                 continue
             declared = _descriptor_of(param)
             tp = self.params.get(pname) or declared
@@ -184,9 +200,47 @@ class ToolRegistry:
     def __init__(self) -> None:
         self._tools: dict[str, ToolDefinition] = {}
         self._allow_mutating = False
+        self._default_timeout: float | None = None
         self._lock = threading.RLock()
         self._version = 0
         self._schemas_cache: dict[bool, list[dict]] = {}
+
+    def set_default_timeout(self, seconds: float | None) -> None:
+        """Override the default per-tool timeout in seconds (``None`` / ``<= 0`` resets to env/30s)."""
+        with self._lock:
+            self._default_timeout = float(seconds) if (seconds is not None and float(seconds) > 0) else None
+
+    def get_default_timeout(self) -> float:
+        """Return the active default per-tool timeout in seconds."""
+        with self._lock:
+            if self._default_timeout is not None and self._default_timeout > 0:
+                return self._default_timeout
+        return tool_timeout_from_env()
+
+    def effective_timeout(self, tool: ToolDefinition, override: float | None = None) -> float:
+        """Resolve the timeout backstop for *tool*: call override > tool override > default."""
+        if override is not None and float(override) > 0:
+            return float(override)
+        if tool.timeout_seconds is not None and tool.timeout_seconds > 0:
+            return float(tool.timeout_seconds)
+        return self.get_default_timeout()
+
+    def is_call_mutating(self, name: str, args: dict[str, Any] | None = None) -> bool:
+        """Report whether a specific tool call has side effects and must run serially."""
+        tool = self._tools.get(name)
+        if tool is not None and tool.mutating:
+            return True
+        call_args = args or {}
+        if name == "test_endpoint":
+            return not is_safe_http_method(call_args.get("method", "GET"))
+        if name == "batch_test_endpoints":
+            tests = call_args.get("tests")
+            if isinstance(tests, list):
+                return any(
+                    isinstance(entry, dict) and not is_safe_http_method(entry.get("method", "GET"))
+                    for entry in tests
+                )
+        return False
 
     @property
     def version(self) -> int:
@@ -244,20 +298,66 @@ class ToolRegistry:
             self._schemas_cache[include_disabled] = result
             return result
 
-    def execute(self, name: str, args: dict) -> Any:
+    def _prepare_execution(
+        self,
+        name: str,
+        args: dict,
+        timeout: float | None,
+    ) -> tuple[ToolDefinition | None, dict[str, Any] | None, float, dict[str, Any] | None]:
+        """Validate tool existence, mutating gate, and required arguments before dispatching."""
         tool = self._tools.get(name)
         if not tool:
-            return {"error": f"Unknown tool: {name}"}
+            return None, None, 0.0, {"error": f"Unknown tool: {name}"}
         if tool.mutating and not self._allow_mutating:
-            return {"error": f"{name} is {ERR_MUTATING_DISABLED}"}
+            return None, None, 0.0, {"error": f"{name} is {ERR_MUTATING_DISABLED}"}
         try:
             kwargs = tool.bind_arguments(args)
         except MissingArgument as missing:
             # Validation error, not an exception: the model can retry with the argument.
-            return {"error": f"{missing.name} is required"}
+            return None, None, 0.0, {"error": f"{missing.name} is required"}
+        return tool, kwargs, self.effective_timeout(tool, timeout), None
+
+    def execute(self, name: str, args: dict, *, timeout: float | None = None) -> Any:
+        """Execute a registered tool with timeout backstop, bounded workers, and redaction."""
+        tool, base_kwargs, effective, early_err = self._prepare_execution(name, args, timeout)
+        if early_err is not None or tool is None or base_kwargs is None:
+            return early_err
+
+        has_ctx = "ctx" in base_kwargs
+
+        def _invoke(tool_ctx: ToolContext) -> Any:
+            call_kwargs = dict(base_kwargs)
+            if has_ctx:
+                call_kwargs["ctx"] = tool_ctx
+            return tool.execute(**call_kwargs)
+
         try:
-            result = tool.execute(**kwargs)
+            result = run_in_tool_pool(name, _invoke, effective)
             return redact_value(result)
+        except (ToolTimeoutError, ToolSaturatedError) as exc:
+            return {"error": str(exc)}
+        except Exception as e:
+            return {"error": redact_string(str(e))}
+
+    async def execute_async(self, name: str, args: dict, *, timeout: float | None = None) -> Any:
+        """Execute a registered tool asynchronously without blocking the asyncio event loop."""
+        tool, base_kwargs, effective, early_err = self._prepare_execution(name, args, timeout)
+        if early_err is not None or tool is None or base_kwargs is None:
+            return early_err
+
+        has_ctx = "ctx" in base_kwargs
+
+        def _invoke(tool_ctx: ToolContext) -> Any:
+            call_kwargs = dict(base_kwargs)
+            if has_ctx:
+                call_kwargs["ctx"] = tool_ctx
+            return tool.execute(**call_kwargs)
+
+        try:
+            result = await run_in_tool_pool_async(name, _invoke, effective)
+            return redact_value(result)
+        except (ToolTimeoutError, ToolSaturatedError) as exc:
+            return {"error": str(exc)}
         except Exception as e:
             return {"error": redact_string(str(e))}
 
@@ -277,6 +377,7 @@ def debug_tool(
     params: dict[str, ToolParam] | None = None,
     *,
     mutating: bool = False,
+    timeout_seconds: float | None = None,
 ):
     """Decorate a function to register it as a debug tool.
 
@@ -297,6 +398,9 @@ def debug_tool(
     Pass ``mutating=True`` for tools with side effects (GC, log level, cache
     clears, non-safe HTTP to the host app): they are hidden from the LLM and
     refused with a ``disabled`` error until DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true.
+
+    Pass ``timeout_seconds=...`` to override the registry's default timeout
+    backstop for heavy tools (e.g. ``120`` for ``take_heap_snapshot``).
     """
 
     def decorator(func: Callable) -> Callable:
@@ -306,6 +410,7 @@ def debug_tool(
             func=func,
             params=params or {},
             mutating=mutating,
+            timeout_seconds=timeout_seconds,
         )
         registry.register(tool)
         return func

@@ -21,6 +21,7 @@ from typing import Any
 
 from debug_agent.redaction import redact_string
 from debug_agent.tool_registry import ToolParam, debug_tool
+from debug_agent.tool_timeout import ToolTimeoutError, run_io_with_timeout
 
 # /etc/resolv.conf on Linux and macOS. Module-level so tests can point it at a fixture.
 RESOLV_CONF_PATH = "/etc/resolv.conf"
@@ -263,21 +264,17 @@ def parse_resolv_conf(path: str) -> dict[str, Any] | None:
 
 
 def _lookup(hostname: str, timeout: float) -> list[str]:
-    """``socket.getaddrinfo`` in a worker thread, bounded by *timeout* (seconds)."""
-    executor = concurrent.futures.ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="debug-agent-dns-lookup"
-    )
+    """``socket.getaddrinfo`` on the bounded I/O worker pool, capped by *timeout* (seconds)."""
     try:
-        future = executor.submit(socket.getaddrinfo, hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
-        try:
-            infos = future.result(timeout=timeout)
-        except concurrent.futures.TimeoutError:
-            raise LookupTimeout(
-                f"DNS lookup of '{hostname}' did not finish within {timeout:g} s"
-            ) from None
-    finally:
-        # wait=False: a resolver still stuck must not block the caller on shutdown.
-        executor.shutdown(wait=False)
+        infos = run_io_with_timeout(
+            lambda: socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM),
+            timeout,
+            label=f"DNS lookup of '{hostname}'",
+        )
+    except ToolTimeoutError:
+        raise LookupTimeout(
+            f"DNS lookup of '{hostname}' did not finish within {timeout:g} s"
+        ) from None
 
     addresses: list[str] = []
     for info in infos:

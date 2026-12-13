@@ -15,6 +15,18 @@ import time
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_timeout import (
+    ToolTimeoutError,
+    current_tool_context,
+    remaining_tool_timeout,
+    run_io_with_timeout,
+)
+
+# In-tool Redis timeout caps (M5): bounded per-op timeout, sample cap, total budget.
+REDIS_OP_TIMEOUT_SECONDS = 5.0
+REDIS_PING_TIMEOUT_SECONDS = 2.0
+REDIS_LATENCY_MAX_SAMPLES = 50
+REDIS_LATENCY_TOTAL_BUDGET_SECONDS = 10.0
 
 
 # ─── Registration mechanism ──────────────────────────────────────────────────
@@ -43,18 +55,14 @@ def _redis_available() -> bool:
         return False
 
 
-def _coerce_int(value: Any, default: int = 10) -> int:
-    """Best-effort int coercion; falls back to ``default`` for non-ints.
-
-    Tool parameters declared with ``ToolParam(...)`` as the default are only
-    replaced when the caller (LLM) supplies a real value. When a tool is
-    invoked without the argument, we may receive the ``ToolParam`` sentinel,
-    so we coerce defensively.
-    """
+def _coerce_int(value: Any, default: int = 10, maximum: int = REDIS_LATENCY_MAX_SAMPLES) -> int:
+    """Best-effort int coercion clamped to ``1..maximum``."""
     try:
-        return max(1, int(value))
+        if isinstance(value, bool):
+            return max(1, min(default, maximum))
+        return max(1, min(int(value), maximum))
     except (TypeError, ValueError):
-        return max(1, default)
+        return max(1, min(default, maximum))
 
 
 def _ensure_clients() -> dict[str, Any] | None:
@@ -157,7 +165,10 @@ def get_redis_info() -> dict:
     result = []
     for name, client in clients.items():
         try:
-            info = client.info()
+            info = run_io_with_timeout(client.info, REDIS_OP_TIMEOUT_SECONDS, label="Redis INFO")
+        except ToolTimeoutError as exc:
+            result.append({"name": name, "error": str(exc)})
+            continue
         except Exception as exc:  # network / auth errors
             result.append({"name": name, "error": f"Failed to execute INFO: {exc}"})
             continue
@@ -210,15 +221,23 @@ def get_redis_latency(
             "registered_count": 0,
         }
 
-    n = _coerce_int(samples, default=10)
+    n = _coerce_int(samples, default=10, maximum=REDIS_LATENCY_MAX_SAMPLES)
+    total_budget = remaining_tool_timeout(REDIS_LATENCY_TOTAL_BUDGET_SECONDS)
+    deadline = time.monotonic() + total_budget
+    ctx = current_tool_context()
     result = []
     for name, client in clients.items():
         latencies: list[float] = []
         errors = 0
         for _ in range(n):
+            budget_left = deadline - time.monotonic()
+            if budget_left <= 0 or (ctx is not None and ctx.is_cancelled()):
+                errors += 1
+                break
+            ping_timeout = min(REDIS_PING_TIMEOUT_SECONDS, budget_left)
             start = time.perf_counter()
             try:
-                client.ping()
+                run_io_with_timeout(client.ping, ping_timeout, label="Redis PING")
                 latencies.append((time.perf_counter() - start) * 1000.0)
             except Exception:
                 errors += 1
@@ -268,7 +287,10 @@ def get_redis_config() -> dict:
     result = []
     for name, client in clients.items():
         try:
-            raw = client.config_get()
+            raw = run_io_with_timeout(client.config_get, REDIS_OP_TIMEOUT_SECONDS, label="Redis CONFIG GET")
+        except ToolTimeoutError as exc:
+            result.append({"name": name, "error": str(exc)})
+            continue
         except Exception as exc:  # CONFIG may be disabled via rename-command / ACLs
             result.append({"name": name, "error": f"Failed to execute CONFIG GET: {exc}"})
             continue

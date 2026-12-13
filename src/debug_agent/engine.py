@@ -5,6 +5,9 @@ Spring-aligned: dynamic system prompt, ChatSession, ContextCompressor, real stre
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import contextvars
 import json
 import logging
 import threading
@@ -21,6 +24,9 @@ from debug_agent.system_prompt_builder import SystemPromptBuilder
 from debug_agent.tool_registry import registry
 
 logger = logging.getLogger("debug_agent")
+
+# Maximum contiguous read-only tool calls executed concurrently in one turn.
+MAX_CONCURRENT_READONLY_TOOLS = 4
 
 # The unauthenticated warning is emitted once per process, however many engines
 # are constructed (mirrors warnOnce in go-debug-agent).
@@ -97,6 +103,7 @@ class DebugEngine:
         # Applied before the system prompt is built so hidden (mutating) tools
         # are neither advertised to the LLM nor listed in the prompt.
         registry.set_allow_mutating_tools(config.allow_mutating_tools)
+        registry.set_default_timeout(config.tool_timeout_seconds)
         _warn_if_unauthenticated(config)
 
         # Flight recorder: one metric sampler per process, started when the agent
@@ -172,6 +179,155 @@ class DebugEngine:
         oldest_id = min(self._sessions, key=lambda sid: self._sessions[sid].last_active_at)
         del self._sessions[oldest_id]
 
+    # ==================== Tool Call Batching & Execution ====================
+
+    def _parse_tool_calls(
+        self,
+        tool_calls: list[dict],
+    ) -> list[tuple[dict, str, dict[str, Any], bool]]:
+        parsed: list[tuple[dict, str, dict[str, Any], bool]] = []
+        for tc in tool_calls:
+            tool_name = tc["function"]["name"]
+            try:
+                args = json.loads(tc["function"]["arguments"] or "{}")
+                if not isinstance(args, dict):
+                    args = {}
+            except json.JSONDecodeError:
+                args = {}
+            mutating = self.tools.is_call_mutating(tool_name, args)
+            parsed.append((tc, tool_name, args, mutating))
+        return parsed
+
+    @staticmethod
+    def _partition_tool_calls(
+        parsed: list[tuple[dict, str, dict[str, Any], bool]],
+    ) -> list[tuple[bool, list[tuple[dict, str, dict[str, Any], bool]]]]:
+        """Group contiguous read-only calls together; isolate each mutating call."""
+        batches: list[tuple[bool, list[tuple[dict, str, dict[str, Any], bool]]]] = []
+        current_ro: list[tuple[dict, str, dict[str, Any], bool]] = []
+        for entry in parsed:
+            if entry[3]:  # mutating
+                if current_ro:
+                    batches.append((False, current_ro))
+                    current_ro = []
+                batches.append((True, [entry]))
+            else:
+                current_ro.append(entry)
+        if current_ro:
+            batches.append((False, current_ro))
+        return batches
+
+    @staticmethod
+    def _serialize_tool_result(result: Any) -> str:
+        safe_result = redact_value(result)
+        result_str = json.dumps(
+            safe_result,
+            default=lambda obj: redact_string(str(obj)),
+            ensure_ascii=False,
+        )
+        if len(result_str) > 12000:
+            result_str = result_str[:12000]
+        return result_str
+
+    def _run_single_tool(self, tool_name: str, args: dict[str, Any]) -> str:
+        try:
+            result = self.tools.execute(tool_name, args)
+        except Exception as exc:
+            result = {"error": redact_string(str(exc))}
+        return self._serialize_tool_result(result)
+
+    async def _run_single_tool_async(self, tool_name: str, args: dict[str, Any]) -> str:
+        try:
+            result = await self.tools.execute_async(tool_name, args)
+        except Exception as exc:
+            result = {"error": redact_string(str(exc))}
+        return self._serialize_tool_result(result)
+
+    def execute_tool_calls(
+        self,
+        tool_calls: list[dict],
+        cb: ChatCallback | None = None,
+    ) -> list[tuple[dict, str]]:
+        """Execute a turn's tool calls (sync): contiguous read-only calls run
+        concurrently (up to 4) with results in call order; mutating calls run serially."""
+        parsed = self._parse_tool_calls(tool_calls)
+        batches = self._partition_tool_calls(parsed)
+        ordered_results: list[tuple[dict, str]] = []
+
+        for is_mutating, batch in batches:
+            if cb is not None:
+                for tc, tool_name, _args, _mut in batch:
+                    cb.on_tool_start(tool_name, tc["function"]["arguments"])
+
+            if is_mutating or len(batch) == 1:
+                batch_outputs = [
+                    self._run_single_tool(tool_name, args)
+                    for _tc, tool_name, args, _mut in batch
+                ]
+            else:
+                workers = min(MAX_CONCURRENT_READONLY_TOOLS, len(batch))
+                batch_outputs = [""] * len(batch)
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=workers,
+                    thread_name_prefix="debug-agent-batch",
+                ) as pool:
+                    futures = []
+                    for idx, (_tc, tool_name, args, _mut) in enumerate(batch):
+                        ctx_copy = contextvars.copy_context()
+                        futures.append(
+                            (idx, pool.submit(ctx_copy.run, self._run_single_tool, tool_name, args))
+                        )
+                    for idx, fut in futures:
+                        batch_outputs[idx] = fut.result()
+
+            for (tc, tool_name, _args, _mut), result_str in zip(batch, batch_outputs):
+                if cb is not None:
+                    cb.on_tool_result(tool_name, result_str)
+                ordered_results.append((tc, result_str))
+
+        return ordered_results
+
+    async def execute_tool_calls_async(
+        self,
+        tool_calls: list[dict],
+        cb: ChatCallback | None = None,
+    ) -> list[tuple[dict, str]]:
+        """Execute a turn's tool calls (async/ASGI): contiguous read-only calls run
+        concurrently (up to 4) without blocking the event loop; mutating calls run serially."""
+        parsed = self._parse_tool_calls(tool_calls)
+        batches = self._partition_tool_calls(parsed)
+        ordered_results: list[tuple[dict, str]] = []
+
+        for is_mutating, batch in batches:
+            if cb is not None:
+                for tc, tool_name, _args, _mut in batch:
+                    cb.on_tool_start(tool_name, tc["function"]["arguments"])
+
+            if is_mutating or len(batch) == 1:
+                batch_outputs = [
+                    await self._run_single_tool_async(tool_name, args)
+                    for _tc, tool_name, args, _mut in batch
+                ]
+            else:
+                sem = asyncio.Semaphore(MAX_CONCURRENT_READONLY_TOOLS)
+
+                async def _bounded(tname: str, targs: dict[str, Any]) -> str:
+                    async with sem:
+                        return await self._run_single_tool_async(tname, targs)
+
+                batch_outputs = list(
+                    await asyncio.gather(
+                        *(_bounded(tool_name, args) for _tc, tool_name, args, _mut in batch)
+                    )
+                )
+
+            for (tc, tool_name, _args, _mut), result_str in zip(batch, batch_outputs):
+                if cb is not None:
+                    cb.on_tool_result(tool_name, result_str)
+                ordered_results.append((tc, result_str))
+
+        return ordered_results
+
     # ==================== Core Tool-Calling Loop ====================
 
     def _run_tool_loop(self, session: ChatSession, cb: ChatCallback):
@@ -228,29 +384,7 @@ class DebugEngine:
                 "tool_calls": handler.tool_calls,
             })
 
-            for tc in handler.tool_calls:
-                tool_name = tc["function"]["name"]
-                try:
-                    args = json.loads(tc["function"]["arguments"] or "{}")
-                except json.JSONDecodeError:
-                    args = {}
-
-                cb.on_tool_start(tool_name, tc["function"]["arguments"])
-
-                try:
-                    result = self.tools.execute(tool_name, args)
-                except Exception as exc:
-                    result = {"error": redact_string(str(exc))}
-                safe_result = redact_value(result)
-                result_str = json.dumps(
-                    safe_result,
-                    default=lambda obj: redact_string(str(obj)),
-                    ensure_ascii=False,
-                )
-                if len(result_str) > 12000:
-                    result_str = result_str[:12000]
-
-                cb.on_tool_result(tool_name, result_str)
+            for tc, result_str in self.execute_tool_calls(handler.tool_calls, cb):
                 session.add_message({
                     "role": "tool",
                     "tool_call_id": tc["id"],

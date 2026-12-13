@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import tracemalloc
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
 
+HEAP_SNAPSHOT_TIMEOUT_SECONDS = 120.0
 
 # ─── Module-level state ───────────────────────────────────────────────────────
 
+_lock = threading.Lock()
 _snapshots: dict[int, dict[str, Any]] = {}
 _next_id: int = 1
 
@@ -59,29 +62,32 @@ def _snapshot_summary(snap: tracemalloc.Snapshot) -> dict[str, Any]:
 @debug_tool(
     "take_heap_snapshot",
     "Take a tracemalloc heap snapshot and return summary of top allocations",
+    timeout_seconds=HEAP_SNAPSHOT_TIMEOUT_SECONDS,
 )
 def take_heap_snapshot() -> dict:
     global _next_id
-    _ensure_tracing()
+    with _lock:
+        _ensure_tracing()
 
-    snap = tracemalloc.take_snapshot()
-    snap_id = _next_id
-    _next_id += 1
-    summary = _snapshot_summary(snap)
-    # Enforce max 50 heap snapshots to prevent unbounded memory growth
-    if len(_snapshots) >= 50:
-        oldest = min(_snapshots.keys())
-        del _snapshots[oldest]
-    _snapshots[snap_id] = {
-        "id": snap_id,
-        "snapshot": snap,
-        "timestamp": time.time(),
-        "summary": summary,
-    }
+        snap = tracemalloc.take_snapshot()
+        snap_id = _next_id
+        _next_id += 1
+        summary = _snapshot_summary(snap)
+        # Enforce max 50 heap snapshots to prevent unbounded memory growth
+        if len(_snapshots) >= 50:
+            oldest = min(_snapshots.keys())
+            del _snapshots[oldest]
+        _snapshots[snap_id] = {
+            "id": snap_id,
+            "snapshot": snap,
+            "timestamp": time.time(),
+            "summary": summary,
+        }
+        total = len(_snapshots)
 
     return {
         "snapshot_id": snap_id,
-        "total_snapshots": len(_snapshots),
+        "total_snapshots": total,
         "summary": summary,
     }
 

@@ -13,6 +13,9 @@ from __future__ import annotations
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_timeout import ToolTimeoutError, run_io_with_timeout
+
+EVALUATOR_TIMEOUT_SECONDS = 5.0
 
 
 # ─── Registration ──────────────────────────────────────────────────────────────
@@ -97,7 +100,20 @@ def evaluate_flag(
 
     if evaluator is not None:
         try:
-            result = bool(evaluator(ctx))
+            result = bool(
+                run_io_with_timeout(
+                    lambda: evaluator(ctx),
+                    EVALUATOR_TIMEOUT_SECONDS,
+                    label=f"feature flag evaluator '{flag_name}'",
+                )
+            )
+        except ToolTimeoutError as exc:
+            return {
+                "flag_name": flag_name,
+                "found": True,
+                "error": str(exc),
+                "static_enabled": flag["enabled"],
+            }
         except Exception as exc:
             return {
                 "flag_name": flag_name,

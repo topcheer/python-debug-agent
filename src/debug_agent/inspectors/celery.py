@@ -14,6 +14,9 @@ from __future__ import annotations
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_timeout import remaining_tool_timeout, run_io_with_timeout
+
+CELERY_INSPECT_TIMEOUT_SECONDS = 3.0
 
 
 # ─── Registration mechanism ──────────────────────────────────────────────────
@@ -105,7 +108,11 @@ def get_celery_queues() -> dict:
     result = []
     for name, app in apps.items():
         try:
-            inspect = app.control.inspect()
+            t = remaining_tool_timeout(CELERY_INSPECT_TIMEOUT_SECONDS)
+            try:
+                inspect = app.control.inspect(timeout=t)
+            except TypeError:
+                inspect = app.control.inspect()
         except Exception as exc:
             result.append({"name": name, "error": f"Could not create inspector: {exc}"})
             continue
@@ -149,9 +156,9 @@ def get_celery_queues() -> dict:
 
 
 def _safe_inspect(func) -> Any:
-    """Call a celery inspect method, returning an error dict on failure."""
+    """Call a celery inspect method with a hard timeout, returning an error dict on failure."""
     try:
-        return func()
+        return run_io_with_timeout(func, CELERY_INSPECT_TIMEOUT_SECONDS, label="Celery inspect")
     except Exception as exc:
         return {"_error": str(exc)}
 
@@ -174,7 +181,11 @@ def get_celery_workers() -> dict:
     result = []
     for name, app in apps.items():
         try:
-            inspect = app.control.inspect()
+            t = remaining_tool_timeout(CELERY_INSPECT_TIMEOUT_SECONDS)
+            try:
+                inspect = app.control.inspect(timeout=t)
+            except TypeError:
+                inspect = app.control.inspect()
         except Exception as exc:
             result.append({"name": name, "error": f"Could not create inspector: {exc}"})
             continue

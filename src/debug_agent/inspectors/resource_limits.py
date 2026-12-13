@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from debug_agent.tool_registry import ToolParam, debug_tool
+from debug_agent.tool_timeout import remaining_tool_timeout
 
 
 # Filesystem and command locations. Overridable in tests (monkeypatch).
@@ -475,7 +476,7 @@ def read_tcp_connections() -> tuple[list[dict[str, str]], str, str | None]:
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            timeout=NETSTAT_TIMEOUT,
+            timeout=remaining_tool_timeout(NETSTAT_TIMEOUT),
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
