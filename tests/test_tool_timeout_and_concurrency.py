@@ -647,3 +647,35 @@ def test_asgi_sse_astream_does_not_block_event_loop():
     assert any("event: done" in c for c in chunks)
     assert ticks >= 2
 
+
+def test_cooperative_tool_raising_after_cancel_returns_unified_timeout_error():
+    """If a tool raises its own exception once cancelled/expired, callers still see the unified timeout error."""
+    def raise_on_cancel(ctx) -> dict:
+        ctx.sleep(2.0)
+        raise RuntimeError("tool-internal-abort-error")
+
+    def raise_on_explicit_cancel(ctx) -> dict:
+        ctx.cancel()
+        raise RuntimeError("tool-internal-abort-error")
+
+    c1 = _register_temp_tool("m5_raise_on_timeout", raise_on_cancel)
+    c2 = _register_temp_tool("m5_raise_on_cancel", raise_on_explicit_cancel)
+    try:
+        # Deadline expiry race (sync & async)
+        assert registry.execute("m5_raise_on_timeout", {}, timeout=0.05) == {
+            "error": "tool 'm5_raise_on_timeout' timed out after 0.05 seconds"
+        }
+        assert asyncio.run(registry.execute_async("m5_raise_on_timeout", {}, timeout=0.05)) == {
+            "error": "tool 'm5_raise_on_timeout' timed out after 0.05 seconds"
+        }
+        # Tool raises immediately after cancel before outer wait finishes (sync & async)
+        assert registry.execute("m5_raise_on_cancel", {}, timeout=1.0) == {
+            "error": "tool 'm5_raise_on_cancel' timed out after 1 seconds"
+        }
+        assert asyncio.run(registry.execute_async("m5_raise_on_cancel", {}, timeout=1.0)) == {
+            "error": "tool 'm5_raise_on_cancel' timed out after 1 seconds"
+        }
+    finally:
+        c1()
+        c2()
+

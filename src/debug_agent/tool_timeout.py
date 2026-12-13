@@ -191,12 +191,16 @@ def run_in_tool_pool(
             f"tool '{name}' rejected: too many timed-out tool calls still running"
         )
 
-    if not done.wait(effective):
+    if not done.wait(tool_ctx.remaining_seconds()):
         tool_ctx.cancel()
         raise ToolTimeoutError(
             f"tool '{name}' timed out after {format_timeout_seconds(effective)} seconds"
         )
 
+    if tool_ctx.is_cancelled():
+        raise ToolTimeoutError(
+            f"tool '{name}' timed out after {format_timeout_seconds(effective)} seconds"
+        )
     if outcome[1] is not None:
         raise outcome[1]
     return outcome[0]
@@ -234,12 +238,23 @@ async def run_in_tool_pool_async(
         )
 
     try:
-        return await asyncio.wait_for(fut, timeout=effective)
+        result = await asyncio.wait_for(fut, timeout=tool_ctx.remaining_seconds())
     except asyncio.TimeoutError:
         tool_ctx.cancel()
         raise ToolTimeoutError(
             f"tool '{name}' timed out after {format_timeout_seconds(effective)} seconds"
         ) from None
+    except Exception:
+        if tool_ctx.is_cancelled():
+            raise ToolTimeoutError(
+                f"tool '{name}' timed out after {format_timeout_seconds(effective)} seconds"
+            ) from None
+        raise
+    if tool_ctx.is_cancelled():
+        raise ToolTimeoutError(
+            f"tool '{name}' timed out after {format_timeout_seconds(effective)} seconds"
+        )
+    return result
 
 
 def run_io_with_timeout(
