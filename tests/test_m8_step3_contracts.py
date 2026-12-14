@@ -121,7 +121,7 @@ def test_m8_tracemalloc_limit_depth_and_parameters(tracemalloc_off):
 
 # ---------- get_warnings ----------
 
-WARNING_KEYS = ["count", "total_captured", "warnings", "filters", "file", "timestamp"]
+WARNING_KEYS = ["count", "total_captured", "warnings", "filters"]  # file and timestamp are keys of a warning, not of the answer
 WARNING_ENTRY_KEYS = ["message", "category", "file", "line", "timestamp", "filename", "source_line"]
 WARNING_FILTER_KEYS = ["action", "category", "module", "message", "lineno"]
 
@@ -144,7 +144,7 @@ def test_m8_warnings_default_args_nothing_captured(clean_warnings):
     result = registry.execute("get_warnings", {})
     assert not _missing_keys(result, WARNING_KEYS)
     assert result["count"] == 0 and result["total_captured"] == 0 and result["warnings"] == []
-    assert result["file"] is None and result["timestamp"] is None  # no file, and the hook sees no time
+    assert "file" not in result and "timestamp" not in result  # the contract keeps them on each warning only
     assert isinstance(result["filters"], list)
     for warning_filter in result["filters"]:
         assert not _missing_keys(warning_filter, WARNING_FILTER_KEYS)

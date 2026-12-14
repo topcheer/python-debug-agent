@@ -378,7 +378,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 ### Warnings Inspector
 | Tool | Description |
 |------|-------------|
-| `get_warnings` | The warnings the process emitted and the agent captured, newest last, newest `limit` at most (default 50, 1 to 200), optionally only those whose `category` contains a text: `count`, `total_captured`, each warning with `message`, `category`, `file`, `line` (`timestamp` is null: Python's hook is given no time), and the warning `filters` in force (`action`, `category`, `module`, `message`, `lineno`); `file` is null (there is no warnings file) |
+| `get_warnings` | The warnings the process emitted and the agent captured, newest last, newest `limit` at most (default 50, 1 to 200), optionally only those whose `category` contains a text: `count`, `total_captured`, each warning with `message`, `category`, `file`, `line` (`timestamp` is null: Python's hook is given no time), and the warning `filters` in force (`action`, `category`, `module`, `message`, `lineno`) |
 
 ### Deadlock & Lock Contention Inspector
 | Tool | Description |

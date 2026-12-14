@@ -107,8 +107,6 @@ def get_warnings(
         "total_captured": total,
         "warnings": listed,
         "filters": filters,
-        "file": None,  # Python shows warnings through the hook (stderr by default): there is no file
-        "timestamp": None,
         # Keys this tool returned before stay.
         "returned": len(listed),
         "buffer_capacity": _warning_buffer.maxlen,
