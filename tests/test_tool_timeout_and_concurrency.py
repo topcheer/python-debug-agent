@@ -289,7 +289,7 @@ def test_cpu_profile_duration_clamped():
     """start_cpu_profile clamps duration_seconds to 1..120."""
     try:
         res = registry.execute("start_cpu_profile", {"duration_seconds": 99999})
-        assert "error" not in res, res
+        assert res["status"] == "started" and res["error"] is None, res  # M8: error is a key that stays null
         assert res["duration_seconds"] == 120
     finally:
         registry.execute("stop_cpu_profile", {})

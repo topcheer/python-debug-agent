@@ -424,9 +424,9 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 ### CPU Profiler Inspector
 | Tool | Description |
 |------|-------------|
-| `start_cpu_profile` | Start a CPU profiling session (cProfile/yappi) |
-| `stop_cpu_profile` | Stop CPU profiling and return collected profile data |
-| `get_top_functions` | Get top CPU-consuming functions from the current profile |
+| `start_cpu_profile` | Start a sampling CPU profile of every thread and return at once; the profile runs in the background for `duration_seconds` (default 10, 1 to 120) or until `stop_cpu_profile`; `status` is `started` or `already_running` (backend `thread-sampler`: one `sys._current_frames()` sample every 20 ms, no hook on any thread) |
+| `stop_cpu_profile` | Stop the running CPU profile, or read the last finished one (`stopped`, `completed`, `not_running`): `elapsed_seconds`, `total_samples` and the top 20 functions by inclusive time (`function`, `file`, `line`, `self_ms`, `total_ms`, `samples`; `calls` is null, a sampler counts no calls); threads that wait (sleep, a lock, a queue, a read) are not counted as CPU samples and are listed under `python.idle_samples_per_thread` |
+| `get_top_functions` | Top functions of the last CPU profile, `limit` (default 20, 1 to 200) and `sort_by` (`total`, `self` or `samples`) |
 
 ### Memory Leak Detector Inspector
 | Tool | Description |

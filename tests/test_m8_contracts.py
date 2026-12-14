@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import json
 import math
+import sys
+import threading
+import time
 import types
 from datetime import datetime
 
@@ -20,6 +23,7 @@ import pytest
 from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
 from debug_agent.inspectors import (
     config_inspector,
+    cpu_profile_inspector,
     health_inspector,
     locks_inspector,
     logging_inspector,
@@ -1165,3 +1169,147 @@ def test_m8_detect_deadlock_waiting_without_a_cycle(clean_locks):
 
     properties, required = _schema_params("detect_deadlock")
     assert properties == set() and required == set()
+
+
+# ---------- CPU profile family (rework) ----------
+
+START_CPU_KEYS = ["status", "active", "duration_seconds", "started_at", "message", "error"]
+STOP_CPU_KEYS = ["status", "elapsed_seconds", "total_samples", "top_functions"]
+TOP_CPU_KEYS = ["count", "sort_by", "functions"]
+CPU_FUNCTION_KEYS = ["function", "file", "line", "self_ms", "total_ms", "samples", "calls"]
+
+
+def _cpu_busy_work(stop) -> int:
+    n = 0
+    while not stop.is_set():
+        for i in range(200):  # a plain loop keeps this function the leaf frame of every sample
+            n += i * i
+    return n
+
+
+class _BusyThread(threading.Thread):
+    def __init__(self):
+        super().__init__(name="m8-busy", daemon=True)
+        self.stop = threading.Event()
+        self.profile_after = "not finished"
+
+    def run(self):
+        _cpu_busy_work(self.stop)
+        self.profile_after = sys.getprofile()
+
+
+@pytest.fixture
+def idle_profiler():
+    # cpu_profile_inspector is bound at import time: the module the registered tool reads and writes.
+    if cpu_profile_inspector._profiler is not None:
+        registry.execute("stop_cpu_profile", {})
+    saved = cpu_profile_inspector._last_profile
+    cpu_profile_inspector._last_profile = None
+    try:
+        yield cpu_profile_inspector
+    finally:
+        if cpu_profile_inspector._profiler is not None:
+            registry.execute("stop_cpu_profile", {})
+        cpu_profile_inspector._last_profile = saved
+
+
+def test_m8_start_cpu_profile_returns_at_once(idle_profiler):
+    began = time.perf_counter()
+    started = registry.execute("start_cpu_profile", {"duration_seconds": 5})
+    assert time.perf_counter() - began < 1.0  # it returns at once; the profile runs in the background
+    assert not _missing_keys(started, START_CPU_KEYS)
+    assert started["status"] == "started" and started["active"] is True and started["duration_seconds"] == 5
+    assert datetime.fromisoformat(started["started_at"]).utcoffset() is not None
+    assert started["message"] is None and started["error"] is None
+    assert started["backend"] == "thread-sampler"  # the key the tool had before M8
+    assert idle_profiler._profiler is not None
+
+    again = registry.execute("start_cpu_profile", {"duration_seconds": 30})
+    assert again["status"] == "already_running" and again["active"] is True and again["duration_seconds"] == 5
+    assert "stop_cpu_profile" in again["message"] and again["error"] is None
+
+    stopped = registry.execute("stop_cpu_profile", {})
+    assert stopped["status"] == "stopped" and idle_profiler._profiler is None
+    # No hook anywhere: neither the thread that started nor the one that stopped carries one.
+    assert sys.getprofile() is None and sys.gettrace() is None
+
+    properties, required = _schema_params("start_cpu_profile")
+    assert properties == {"duration_seconds"} and required == set()
+    properties, required = _schema_params("stop_cpu_profile")
+    assert properties == set() and required == set()
+
+
+def test_m8_cpu_profile_sees_every_thread_and_leaves_no_hook(idle_profiler):
+    busy = _BusyThread()
+    busy.start()
+    try:
+        assert registry.execute("start_cpu_profile", {"duration_seconds": 5})["status"] == "started"
+        time.sleep(0.6)
+        stopped = registry.execute("stop_cpu_profile", {})
+    finally:
+        busy.stop.set()
+        busy.join(timeout=5)
+
+    assert not _missing_keys(stopped, STOP_CPU_KEYS)
+    assert stopped["status"] == "stopped" and stopped["error"] is None
+    assert 0.3 <= stopped["elapsed_seconds"] <= 3.0
+    assert stopped["total_samples"] >= 10
+    functions = stopped["top_functions"]
+    assert functions and all(not _missing_keys(f, CPU_FUNCTION_KEYS) for f in functions)
+    hot = next((f for f in functions if f["function"] == "_cpu_busy_work"), None)
+    assert hot is not None, functions  # the application's thread, not the agent's own bookkeeping
+    assert hot["samples"] >= 5 and hot["self_ms"] > 0 and hot["calls"] is None
+    assert hot["file"].endswith("test_m8_contracts.py") and isinstance(hot["line"], int)
+    assert hot["total_ms"] >= hot["self_ms"]
+    assert stopped["python"]["per_thread"].get("m8-busy", 0) >= 5
+    # Keys the tool returned before M8 stay: a sampler counts no calls.
+    assert stopped["total_calls"] is None and stopped["limit"] == 20 and stopped["sort_by"] == "total"
+    assert busy.profile_after is None  # no hook left on the profiled thread
+    assert sys.getprofile() is None
+
+
+def test_m8_cpu_profile_finishes_on_its_own(idle_profiler):
+    busy = _BusyThread()
+    busy.start()
+    try:
+        assert registry.execute("start_cpu_profile", {"duration_seconds": 1})["status"] == "started"
+        deadline = time.time() + 4
+        while idle_profiler._profiler is not None and time.time() < deadline:
+            time.sleep(0.05)
+        assert idle_profiler._profiler is None  # the duration ended: nothing keeps running
+
+        later = registry.execute("stop_cpu_profile", {})
+        assert later["status"] == "completed" and later["top_functions"]
+
+        top = registry.execute("get_top_functions", {"limit": 5, "sort_by": "self"})
+        assert not _missing_keys(top, TOP_CPU_KEYS)
+        assert 1 <= top["count"] <= 5 and top["sort_by"] == "self" and top["limit"] == 5
+        assert top["functions"][0]["self_ms"] >= top["functions"][-1]["self_ms"]
+        assert top["message"] is None
+        assert top["functions"][0]["function"] == "_cpu_busy_work"
+
+        by_total = registry.execute("get_top_functions", {"limit": 5000, "sort_by": "cumulative"})
+        assert by_total["limit"] == 200 and by_total["sort_by"] == "total"  # the spelling before M8
+        assert by_total["count"] <= 200
+        unknown = registry.execute("get_top_functions", {"sort_by": "nonsense"})
+        assert unknown["sort_by"] == "total"
+    finally:
+        busy.stop.set()
+        busy.join(timeout=5)
+
+
+def test_m8_cpu_tools_without_a_profile(idle_profiler):
+    stopped = registry.execute("stop_cpu_profile", {})
+    assert not _missing_keys(stopped, STOP_CPU_KEYS)
+    assert stopped["status"] == "not_running"
+    assert stopped["elapsed_seconds"] is None and stopped["total_samples"] is None and stopped["top_functions"] is None
+    assert "start_cpu_profile" in stopped["message"] and stopped["error"] is None
+    assert stopped["total_calls"] is None and stopped["limit"] == 20 and stopped["sort_by"] == "total"
+
+    top = registry.execute("get_top_functions", {})
+    assert not _missing_keys(top, TOP_CPU_KEYS)
+    assert top["count"] == 0 and top["functions"] is None and top["limit"] == 20 and top["sort_by"] == "total"
+    assert "start_cpu_profile" in top["message"]
+
+    properties, required = _schema_params("get_top_functions")
+    assert properties == {"limit", "sort_by"} and required == set()

@@ -12,12 +12,12 @@ ownership metadata.
 
 from __future__ import annotations
 
-import os
 import sys
 import threading
 import time
 from typing import Any
 
+from debug_agent import frame_inspect
 from debug_agent.tool_registry import debug_tool, ToolParam
 
 
@@ -189,81 +189,12 @@ def get_lock_contention() -> dict:
 _ACQUIRE_FRAME_NAMES = ("acquire", "_acquire", "lock")
 _ACQUIRE_METHOD_NAMES = frozenset({"acquire", "_acquire", "lock", "__enter__"})  # what a blocked frame is calling
 STACK_TRACE_FRAMES = 20
-# The call instructions of Python 3.9 to 3.15, and the two that begin a ``with`` block (its
-# ``__enter__`` has no CALL of its own before 3.14).
-_CALL_OPCODES = frozenset({
-    "CALL", "CALL_KW", "CALL_FUNCTION_EX", "CALL_METHOD", "CALL_FUNCTION", "PRECALL",
-    "BEFORE_WITH", "SETUP_WITH",
-})
-_NAME_OPCODES = frozenset({"LOAD_FAST", "LOAD_DEREF", "LOAD_NAME", "LOAD_GLOBAL", "LOAD_CLOSURE"})
-_call_target_cache: dict[int, tuple[Any, dict[int, tuple[str, str | None]]]] = {}
 
-
-def _call_target(frame: Any) -> tuple[str, str | None] | None:
-    """``(method, variable)`` the frame is calling right now; None when it is not in a call.
-
-    A thread blocked in the C implementation of ``Lock.acquire`` or ``RLock.acquire`` (or at
-    the ``__enter__`` of ``with lock:``) has no Python frame for the call: its top frame is the
-    function that made the call, standing at the call instruction. The bytecode at
-    ``f_lasti`` names the method, and the instruction before it the variable the method is
-    called on, which is where the lock object can be read from.
-    """
-    import dis
-
-    code = frame.f_code
-    cached = _call_target_cache.get(id(code))
-    if cached is None or cached[0] is not code:
-        targets: dict[int, tuple[str, str | None]] = {}
-        try:
-            instructions = list(dis.get_instructions(code))
-        except Exception:
-            instructions = []
-        for index, ins in enumerate(instructions):
-            if ins.opname not in _CALL_OPCODES:
-                continue
-            method = "__enter__" if ins.opname in ("BEFORE_WITH", "SETUP_WITH") else None
-            variable = None
-            for previous in reversed(instructions[:index]):
-                if previous.opname.startswith("CALL"):  # an inner call, not the one being made
-                    break
-                if previous.opname in ("LOAD_ATTR", "LOAD_METHOD"):
-                    if method is None:
-                        method = str(previous.argval)
-                elif previous.opname == "LOAD_SPECIAL" and method is None:
-                    # 3.14+: with lock; loads __exit__ (1) first and __enter__ (0) second.
-                    if previous.arg == 0 or "__enter__" in str(previous.argrepr):
-                        method = "__enter__"
-                elif previous.opname in _NAME_OPCODES and variable is None:
-                    variable = str(previous.argval)
-                if method is not None and variable is not None:
-                    break
-            if method is not None:
-                targets[ins.offset] = (method, variable)
-        cached = (code, targets)
-        if len(_call_target_cache) > 256:
-            _call_target_cache.clear()
-        _call_target_cache[id(code)] = cached
-    return cached[1].get(frame.f_lasti)
-
-
-_THREADING_MODULE_FILE = os.path.abspath(threading.__file__)
-
-
-def _is_threading_module_frame(frame: Any) -> bool:
-    try:
-        return os.path.abspath(frame.f_code.co_filename) == _THREADING_MODULE_FILE
-    except Exception:
-        return False
-
-
-def _stack_trace(frame: Any) -> list[str]:
-    """Up to STACK_TRACE_FRAMES frames of a thread's Python stack, innermost first."""
-    out: list[str] = []
-    f = frame
-    while f is not None and len(out) < STACK_TRACE_FRAMES:
-        out.append(f"{f.f_code.co_name} ({f.f_code.co_filename}:{f.f_lineno})")
-        f = f.f_back
-    return out
+# The reading of another thread's frames lives in debug_agent.frame_inspect (shared with the
+# CPU profiler); these are the names this module used before.
+_call_target = frame_inspect.call_target
+_is_threading_module_frame = frame_inspect.is_threading_module_frame
+_stack_trace = frame_inspect.stack_trace
 
 
 def _lock_in_frame(frame: Any, variable: str | None) -> str | None:
