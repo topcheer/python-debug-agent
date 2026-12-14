@@ -1257,10 +1257,14 @@ def test_m8_cpu_profile_sees_every_thread_and_leaves_no_hook(idle_profiler):
     try:
         assert registry.execute("start_cpu_profile", {"duration_seconds": 30})["status"] == "started"
         # Wait for samples rather than for a fixed time: on a loaded machine a fixed 0.6 s
-        # can hold too few of them.
-        deadline = time.time() + 6
+        # can hold too few of them. And for at least half a second: on a fast one (CI) 40
+        # samples come in 0.2 s, less than the window the assertions below assume.
+        started = time.time()
+        deadline = started + 6
         session = idle_profiler._profiler
-        while session is not None and session.total_samples < 40 and time.time() < deadline:
+        while session is not None and time.time() < deadline:
+            if session.total_samples >= 40 and time.time() - started >= 0.6:
+                break
             time.sleep(0.05)
             session = idle_profiler._profiler
         stopped = registry.execute("stop_cpu_profile", {})

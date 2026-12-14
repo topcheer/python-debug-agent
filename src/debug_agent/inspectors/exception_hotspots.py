@@ -125,9 +125,12 @@ def _line_of(code: Any, offset: int) -> int | None:
             for instruction in dis.get_instructions(code):
                 if instruction.opname == "CACHE":
                     continue
-                line = getattr(instruction.positions, "lineno", None) if instruction.positions else None
+                # Instruction.positions exists from 3.11; before it only the first instruction of
+                # a line carries starts_line, and the nearest one before is the line.
+                positions = getattr(instruction, "positions", None)
+                line = getattr(positions, "lineno", None) if positions is not None else None
                 if line is None:
-                    line = instruction.starts_line
+                    line = instruction.starts_line or None
                 if line is not None:
                     starts.append((instruction.offset, line))
         except Exception:
