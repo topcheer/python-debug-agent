@@ -226,7 +226,7 @@ def _no_profile_answer(status: str, message: str) -> dict[str, Any]:
     }
 
 
-def start_profile(duration_seconds: float) -> dict[str, Any]:
+def _start_profile(duration_seconds: float) -> dict[str, Any]:
     """Start a profile that runs for *duration_seconds* (test hook; the tool clamps to 1..120)."""
     global _profiler
     with _lock:
@@ -258,7 +258,7 @@ def start_profile(duration_seconds: float) -> dict[str, Any]:
     }
 
 
-def stop_profile() -> dict[str, Any]:
+def _stop_profile() -> dict[str, Any]:
     """Stop the running profile (or read the last finished one)."""
     global _profiler
     with _lock:
@@ -278,7 +278,7 @@ def stop_profile() -> dict[str, Any]:
     return _profile_answer("stopped", profile)
 
 
-def top_functions(limit: int, sort_by: str | None) -> dict[str, Any]:
+def _top_functions(limit: int, sort_by: str | None) -> dict[str, Any]:
     """The top functions of the last profile, sorted as asked."""
     n = min(positive_int(limit, 20), MAX_TOP_FUNCTIONS_LIMIT)
     asked = str(sort_by or "total").lower()
@@ -312,7 +312,7 @@ def start_cpu_profile(
         "How long the profile runs, in seconds (default 10, 1 to 120)", required=False, default=10
     ),
 ) -> dict:
-    return start_profile(_as_duration(duration_seconds))
+    return _start_profile(_as_duration(duration_seconds))
 
 
 @debug_tool(
@@ -320,7 +320,7 @@ def start_cpu_profile(
     "Stop the running CPU profile (or read the last finished one) and return the top 20 functions by inclusive time",
 )
 def stop_cpu_profile() -> dict:
-    return stop_profile()
+    return _stop_profile()
 
 
 @debug_tool(
@@ -335,4 +335,4 @@ def get_top_functions(
     limit: int = ToolParam("Max number of functions to return (default 20, 1 to 200)", required=False, default=20),
     sort_by: str = ToolParam("Sort key: total (default), self or samples", required=False, default="total"),
 ) -> dict:
-    return top_functions(limit, sort_by)
+    return _top_functions(limit, sort_by)
