@@ -466,7 +466,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_health_status` | Run all registered health checks and return UP/DOWN/DEGRADED per component |
-| `get_health_detail` | Deep-dive into a specific health check component |
+| `get_health_detail` | Run one registered health check by `component_name`: `status` (`UP`, `DOWN`, `DEGRADED`; any other text is kept under `python.status_text`), `latency_ms`, `details`, `error`, RFC 3339 `timestamp`, or the registered `available` names when there is no such check |
 
 ### Scheduler Inspector
 | Tool | Description |

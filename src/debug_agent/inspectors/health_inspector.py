@@ -43,6 +43,12 @@ _VALID_STATUSES = {"UP", "DOWN", "DEGRADED"}
 
 
 def _run_check(name: str, fn: Callable[..., Any]) -> dict:
+    """Run one check: name, status (one of UP, DOWN, DEGRADED), latency_ms and what it returned.
+
+    ``status_text`` is the status exactly as the check returned it (it differs from
+    ``status`` when the text is none of the three); get_health_detail reports it under
+    the platform key.
+    """
     start = time.time()
     try:
         result = run_io_with_timeout(fn, HEALTH_CHECK_TIMEOUT_SECONDS, label=f"health check '{name}'")
@@ -55,6 +61,7 @@ def _run_check(name: str, fn: Callable[..., Any]) -> dict:
             return {
                 "name": name,
                 "status": status,
+                "status_text": str(result.get("status", "UP")),
                 "latency_ms": elapsed_ms,
                 "details": result.get("details", {k: v for k, v in result.items() if k != "status"}),
             }
@@ -66,14 +73,16 @@ def _run_check(name: str, fn: Callable[..., Any]) -> dict:
             status = "UP"
         else:
             status = "DOWN"
-        return {"name": name, "status": status, "latency_ms": elapsed_ms}
+        return {"name": name, "status": status, "status_text": status, "latency_ms": elapsed_ms, "details": result}
 
     except ToolTimeoutError as exc:
         elapsed_ms = round((time.time() - start) * 1000, 2)
         return {
             "name": name,
             "status": "DOWN",
+            "status_text": "DOWN",
             "latency_ms": elapsed_ms,
+            "details": None,
             "error": str(exc),
         }
     except Exception as exc:
@@ -81,9 +90,17 @@ def _run_check(name: str, fn: Callable[..., Any]) -> dict:
         return {
             "name": name,
             "status": "DOWN",
+            "status_text": "DOWN",
             "latency_ms": elapsed_ms,
+            "details": None,
             "error": f"{type(exc).__name__}: {exc}",
         }
+
+
+def _iso_now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 # ─── Tools ────────────────────────────────────────────────────────────────────
@@ -114,13 +131,13 @@ def get_health_status() -> dict:
     return {
         "overall": overall,
         "components_checked": len(results),
-        "components": results,
+        "components": [{k: v for k, v in r.items() if k != "status_text"} for r in results],
     }
 
 
 @debug_tool(
     "get_health_detail",
-    "Deep-dive into a specific health check component",
+    "Run one registered health check by name and return its status, how long it took and what it produced",
 )
 def get_health_detail(
     component_name: str = ToolParam("Name of the health check component to inspect"),
@@ -128,8 +145,26 @@ def get_health_detail(
     fn = _health_checks.get(component_name)
     if fn is None:
         return {
-            "error": f"No health check registered for '{component_name}'",
+            "name": component_name,
+            "status": None,
+            "latency_ms": None,
+            "details": None,
             "available": list(_health_checks.keys()),
+            "error": f"No health check registered for '{component_name}'",
+            "timestamp": None,
+            "message": (
+                f"No health check is registered under the name '{component_name}'. "
+                "Register one with @register_health_check(name)."
+            ),
         }
 
-    return _run_check(component_name, fn)
+    result: dict[str, Any] = {"available": None, "error": None, **_run_check(component_name, fn)}
+    result["timestamp"] = _iso_now()
+    # A status text that is none of UP, DOWN and DEGRADED is not a status of the contract:
+    # the common key is null and the text stays under the platform key.
+    status_text = result.pop("status_text", None)
+    if status_text is not None and status_text.upper() not in _VALID_STATUSES:
+        result["status"] = None
+    if status_text is not None and status_text.upper() != result.get("status"):
+        result["python"] = {"status_text": status_text}
+    return result

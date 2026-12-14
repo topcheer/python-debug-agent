@@ -19,6 +19,7 @@ import pytest
 
 from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
 from debug_agent.inspectors import (
+    health_inspector,
     pool_inspector,
     redis as redis_inspector,
     scheduler_inspector,
@@ -601,3 +602,73 @@ def test_m8_job_history_job_name_limit_and_unknown_name(clean_jobs):
 
     properties, required = _schema_params("get_job_history")
     assert properties == {"job_name", "limit"} and required == set()
+
+
+# ---------- get_health_detail ----------
+
+HEALTH_DETAIL_KEYS = ["name", "status", "latency_ms", "details", "available", "error", "timestamp"]
+
+
+@pytest.fixture
+def clean_health():
+    saved = dict(health_inspector._health_checks)
+    health_inspector._health_checks.clear()
+    try:
+        yield health_inspector
+    finally:
+        health_inspector._health_checks.clear()
+        health_inspector._health_checks.update(saved)
+
+
+def test_m8_health_detail_unknown_component(clean_health):
+    result = registry.execute("get_health_detail", {"component_name": "m8-no-such-check"})  # the sample_args of the contract
+    assert not _missing_keys(result, HEALTH_DETAIL_KEYS)
+    assert result["name"] == "m8-no-such-check"
+    assert result["status"] is None and result["latency_ms"] is None and result["details"] is None
+    assert result["available"] == [] and result["timestamp"] is None
+    assert result["error"] == "No health check registered for 'm8-no-such-check'"  # the answer the tool gave before M8
+    assert "register_health_check" in result["message"]
+
+
+def test_m8_health_detail_runs_the_check(clean_health):
+    @clean_health.register_health_check("database")
+    def check_database():
+        return {"status": "DEGRADED", "details": {"latency_ms": 2.1}}
+
+    @clean_health.register_health_check("raw")
+    def check_raw():
+        return {"status": "WARN", "details": "slow"}
+
+    @clean_health.register_health_check("truthy")
+    def check_truthy():
+        return True
+
+    @clean_health.register_health_check("broken")
+    def check_broken():
+        raise ConnectionError("refused")
+
+    result = registry.execute("get_health_detail", {"component_name": "database"})
+    assert not _missing_keys(result, HEALTH_DETAIL_KEYS)
+    assert result["name"] == "database" and result["status"] == "DEGRADED"
+    assert result["details"] == {"latency_ms": 2.1} and result["latency_ms"] >= 0
+    assert result["error"] is None and result["available"] is None
+    assert datetime.fromisoformat(result["timestamp"]).utcoffset() is not None
+
+    raw = registry.execute("get_health_detail", {"component_name": "raw"})
+    assert raw["status"] is None  # not one of UP, DOWN, DEGRADED
+    assert raw["python"] == {"status_text": "WARN"} and raw["details"] == "slow"
+
+    truthy = registry.execute("get_health_detail", {"component_name": "truthy"})
+    assert truthy["status"] == "UP" and truthy["details"] is True and truthy["error"] is None
+
+    broken = registry.execute("get_health_detail", {"component_name": "broken"})
+    assert broken["status"] == "DOWN" and "refused" in broken["error"]
+    assert broken["details"] is None and datetime.fromisoformat(broken["timestamp"]).utcoffset() is not None
+
+    # The sibling tool keeps its behaviour: every component, overall status.
+    status = registry.execute("get_health_status", {})
+    assert status["overall"] == "DOWN" and status["components_checked"] == 4
+    assert {component["status"] for component in status["components"]} == {"UP", "DOWN", "DEGRADED"}  # raw text mapped as before
+
+    properties, required = _schema_params("get_health_detail")
+    assert properties == {"component_name"} and required == {"component_name"}
