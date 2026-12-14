@@ -1,34 +1,207 @@
 {
-  "about": "Shared vectors for one redaction rule of M3 (secrets never leave the process): what counts as a JWT-like token. Each port copies this file into its own test tree byte for byte and runs a table-driven test over it: redact(input) must change the input exactly when `redacted` is true. The input is the concatenenation of the parts: a string, or {\"repeat\": [unit, times]}. The rule (ruled on 2026-12-14, after Python and Ruby were found to let encrypted tokens through): a token is redacted when it starts with `eyJ`, has three or more base64url segments separated by dots (each at least 4 characters), and is not immediately next to a letter, digit or underscore on either side. The second segment need not start with `eyJ` (the payload of a plain JWT does; the key, the IV and the ciphertext of an encrypted token do not). Go, Node and .NET already behave this way; Python and Ruby required `eyJ` at the start of the second segment, Spring did not redact a token that follows a hyphen.",
+  "about": "Shared vectors for one redaction rule of M3 (secrets never leave the process): what counts as a JWT-like token. Each port copies this file into its own test tree byte for byte and runs a table-driven test over it. The input is the concatenation of the parts: a string, or {\"repeat\": [unit, times]}. A vector with \"redacted\": false must come back exactly as it went in. A vector with \"redacted\": true must change, and for every entry of its \"tokens\" array no dot-separated segment of 6 or more characters may appear in the output (the whole token is masked, not its first three segments). An entry of \"tokens\" is a string, or a list of parts to join. The rule (ruled on 2026-12-14, revised the same day): a token starts with `eyJ`, goes on with at least 4 base64url characters, and is followed by two or more dot-separated segments; every further dot-separated segment belongs to the token. A segment after the first may be empty (an encrypted token whose key is not in the token has an empty second segment). A token is not immediately next to a letter, digit or underscore on either side. The second segment need not start with `eyJ`. History: Python and Ruby first required `eyJ` at the start of the second segment and let encrypted tokens through; Spring did not redact a token that follows a hyphen; all six ports matched exactly three segments, so a five-segment token kept its ciphertext and tag in the output, and none matched a token with an empty second segment.",
+  "pattern_python": "(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]*){2,}(?![A-Za-z0-9_])",
+  "pattern_with_word_boundaries": "\\beyJ[A-Za-z0-9_-]{4,}(?:\\.[A-Za-z0-9_-]*){2,}\\b",
   "vectors": [
-    {"name": "standard_jwt", "redacted": true,
-     "parts": ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"]},
-    {"name": "long_jwt_payload_is_json", "redacted": true,
-     "parts": ["eyJhbGciOiJIUzI1NiJ9.eyJkYXRhIjoi", {"repeat": ["QmFzZTY0UGF5bG9hZA", 700]}, ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"]},
-    {"name": "long_jwt_payload_not_json", "redacted": true,
-     "parts": ["eyJhbGciOiJIUzI1NiJ9.", {"repeat": ["AbCdEfGh12", 1500]}, ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
-     "note": "the L3 input of rule R2"},
-    {"name": "encrypted_token_five_segments", "redacted": true,
-     "parts": ["eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ.XZg7N9pQ2mR4tK8vF3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
-     "note": "a JWE: the second segment is the encrypted key, it does not start with eyJ"},
-    {"name": "payload_starts_with_eyI", "redacted": true,
-     "parts": ["eyJhbGciOiJIUzI1NiJ9.eyIgaWQiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
-     "note": "a payload that starts with a space after the brace encodes to eyI"},
-    {"name": "token_after_a_hyphen", "redacted": true,
-     "parts": ["prefix-eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"]},
-    {"name": "token_after_a_letter", "redacted": false,
-     "parts": ["XeyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"],
-     "note": "part of a longer base64url string, not a token"},
-    {"name": "token_inside_a_bearer_header", "redacted": true,
-     "parts": ["Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"]},
-    {"name": "two_tokens_in_one_line", "redacted": true,
-     "parts": ["a=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c b=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIyIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"]},
-    {"name": "two_segments_only", "redacted": false,
-     "parts": ["eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0"],
-     "note": "no signature segment"},
-    {"name": "the_letters_eyJ_in_plain_text", "redacted": false,
-     "parts": ["the header starts with eyJ because base64 of a brace and a quote is eyJ"]},
-    {"name": "token_as_a_json_value", "redacted": true,
-     "parts": ["{\"token\": \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\"}"]}
+    {
+      "name": "standard_jwt",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ]
+    },
+    {
+      "name": "long_jwt_payload_is_json",
+      "redacted": true,
+      "tokens": [
+        [
+          "eyJkYXRhIjoi",
+          {
+            "repeat": [
+              "QmFzZTY0UGF5bG9hZA",
+              700
+            ]
+          }
+        ]
+      ],
+      "note": "the tokens field holds the payload segment only; its 700 repeats must not survive",
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJkYXRhIjoi",
+        {
+          "repeat": [
+            "QmFzZTY0UGF5bG9hZA",
+            700
+          ]
+        },
+        ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ]
+    },
+    {
+      "name": "long_jwt_payload_not_json",
+      "redacted": true,
+      "tokens": [
+        [
+          "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+          {
+            "repeat": [
+              "AbCdEfGh12",
+              1500
+            ]
+          },
+          ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        ]
+      ],
+      "note": "the L3 input of rule R2",
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.",
+        {
+          "repeat": [
+            "AbCdEfGh12",
+            1500
+          ]
+        },
+        ".SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ]
+    },
+    {
+      "name": "encrypted_token_five_segments",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ.XZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQXZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQXZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQXZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQ.F3vL8qW1zTbG9uZ2.NpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQ.Qx9Yy8Xx7Ww6Zk1vN3bTcA"
+      ],
+      "parts": [
+        "eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00ifQ.XZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQXZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQXZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQXZg7N9pQ2mR4tK8vL3vL8qW1zTbG9uZ2NpcGhlcnRleHR0eXQ.F3vL8qW1zTbG9uZ2.NpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQ.Qx9Yy8Xx7Ww6Zk1vN3bTcA"
+      ],
+      "note": "a JWE: the second segment is the encrypted key, it does not start with eyJ"
+    },
+    {
+      "name": "encrypted_token_empty_key_segment",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..F3vL8qW1zTbG9uZ2.NpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQ.Qx9Yy8Xx7Ww6Zk1vN3bTcA"
+      ],
+      "parts": [
+        "eyJhbGciOiJkaXIiLCJlbmMiOiJBMjU2R0NNIn0..F3vL8qW1zTbG9uZ2.NpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQNpcGhlcnRleHR0eXQ.Qx9Yy8Xx7Ww6Zk1vN3bTcA"
+      ],
+      "note": "alg is dir: the key is not in the token, so the second segment is empty"
+    },
+    {
+      "name": "payload_starts_with_eyI",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyIgaWQiOiAiMSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyIgaWQiOiAiMSJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "note": "a payload that starts with eyI, not eyJ"
+    },
+    {
+      "name": "token_after_a_hyphen",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "prefix-eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ]
+    },
+    {
+      "name": "token_after_a_letter",
+      "redacted": false,
+      "parts": [
+        "XeyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "note": "part of a longer base64url string, not a token"
+    },
+    {
+      "name": "token_inside_a_bearer_header",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ]
+    },
+    {
+      "name": "two_tokens_in_one_line",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5ODc2NTQzMjEwIn0.c5wssQda_VJy6kOP63fJeMpwf4TQ2FKKeMSJRwxKlfS"
+      ],
+      "parts": [
+        "a=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c b=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5ODc2NTQzMjEwIn0.c5wssQda_VJy6kOP63fJeMpwf4TQ2FKKeMSJRwxKlfS"
+      ]
+    },
+    {
+      "name": "two_segments_only",
+      "redacted": false,
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ"
+      ],
+      "note": "no signature segment"
+    },
+    {
+      "name": "the_letters_eyJ_in_plain_text",
+      "redacted": false,
+      "parts": [
+        "the header starts with eyJ because base64 of a brace and a quote is eyJ"
+      ]
+    },
+    {
+      "name": "token_as_a_json_value",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "{\"token\": \"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\"}"
+      ]
+    },
+    {
+      "name": "token_followed_by_a_dotted_word",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "value eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c.then the reply came"
+      ],
+      "note": "the word after the token may or may not be swallowed with it; the token itself must go"
+    },
+    {
+      "name": "token_before_an_ellipsis",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c..."
+      ]
+    },
+    {
+      "name": "short_third_segment",
+      "redacted": true,
+      "tokens": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.ab"
+      ],
+      "parts": [
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.ab"
+      ],
+      "note": "segments after the first may be shorter than 4"
+    },
+    {
+      "name": "first_segment_too_short",
+      "redacted": false,
+      "parts": [
+        "eyJhbG.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6ImV4YW1wbGUifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+      ],
+      "note": "only 3 characters after eyJ"
+    }
   ]
 }
