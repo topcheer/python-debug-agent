@@ -127,37 +127,54 @@ def get_env_vars(
     }
 
 
+_SOURCE_HINT = (
+    "Each key's source is the label given to register_config(name, config_dict, sources={key: source}) "
+    "(env, file, default or override); a key without a label reads 'default'."
+)
+
+
+def _sources_of(cfg_name: str) -> dict[str, str]:
+    """Key to source for one registered configuration."""
+    sources = _config_sources.get(cfg_name, {})
+    return {key: sources.get(key, "default") for key in _registered_configs[cfg_name]}
+
+
 @debug_tool(
     "get_config_sources",
-    "Get config provenance — where each value came from (env, file, default)",
+    "Where the value of each key of each registered configuration comes from (env, file, default, override)",
+    {
+        "config_name": ToolParam("Only this configuration. Omitted: every registered one.", required=False),
+        "name": ToolParam("Same as config_name (the parameter's earlier name).", required=False),
+    },
 )
 def get_config_sources(
+    config_name: str | None = None,
     name: str | None = None,
 ) -> dict:
-    if name:
-        if name not in _registered_configs:
-            return {"error": f"No config registered with name '{name}'"}
-        sources = _config_sources.get(name, {})
-        result: dict[str, Any] = {}
-        for key in _registered_configs[name]:
-            result[key] = sources.get(key, "default")
-        return {"name": name, "sources": result}
+    wanted = config_name or name
+    result: dict[str, Any] = {
+        "count": 0,
+        "configs": {},
+        "config_name": wanted,
+        "name": wanted,  # the parameter's earlier spelling
+        "hint": _SOURCE_HINT,
+        "message": None,
+    }
+
+    if wanted is not None:
+        if wanted not in _registered_configs:
+            result.update({
+                "error": f"No config registered with name '{wanted}'",
+                "message": f"No configuration is registered under the name '{wanted}'. Register it with register_config(name, config_dict).",
+            })
+            return result
+        sources = _sources_of(wanted)
+        result.update({"count": 1, "configs": {wanted: sources}, "sources": sources})  # sources: as before M8
+        return result
 
     if not _registered_configs:
-        return {
-            "count": 0,
-            "configs": {},
-            "message": "No configs registered.",
-        }
+        result["message"] = "No configs registered. Use register_config(name, config_dict, sources={key: source})."
+        return result
 
-    all_sources: dict[str, dict[str, str]] = {}
-    for cfg_name, config in _registered_configs.items():
-        sources = _config_sources.get(cfg_name, {})
-        all_sources[cfg_name] = {
-            key: sources.get(key, "default") for key in config
-        }
-
-    return {
-        "count": len(all_sources),
-        "configs": all_sources,
-    }
+    result.update({"count": len(_registered_configs), "configs": {cfg_name: _sources_of(cfg_name) for cfg_name in _registered_configs}})
+    return result

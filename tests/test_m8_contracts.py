@@ -19,6 +19,7 @@ import pytest
 
 from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
 from debug_agent.inspectors import (
+    config_inspector,
     health_inspector,
     pool_inspector,
     redis as redis_inspector,
@@ -672,3 +673,61 @@ def test_m8_health_detail_runs_the_check(clean_health):
 
     properties, required = _schema_params("get_health_detail")
     assert properties == {"component_name"} and required == {"component_name"}
+
+
+# ---------- get_config_sources ----------
+
+CONFIG_SOURCE_KEYS = ["count", "configs", "config_name", "hint", "message"]
+
+
+@pytest.fixture
+def clean_configs():
+    saved_cfg, saved_src = dict(config_inspector._registered_configs), dict(config_inspector._config_sources)
+    config_inspector._registered_configs.clear()
+    config_inspector._config_sources.clear()
+    try:
+        yield config_inspector
+    finally:
+        config_inspector._registered_configs.clear()
+        config_inspector._registered_configs.update(saved_cfg)
+        config_inspector._config_sources.clear()
+        config_inspector._config_sources.update(saved_src)
+
+
+def test_m8_config_sources_default_args_nothing_registered(clean_configs):
+    result = registry.execute("get_config_sources", {})
+    assert not _missing_keys(result, CONFIG_SOURCE_KEYS)
+    assert result["count"] == 0 and result["configs"] == {}
+    assert result["config_name"] is None and result["name"] is None
+    assert "register_config" in result["message"] and "register_config" in result["hint"]
+
+
+def test_m8_config_sources_every_config_and_one(clean_configs):
+    clean_configs.register_config("app", {"DEBUG": False, "RETRIES": 3, "TIMEOUT": 30}, sources={"DEBUG": "env", "TIMEOUT": "file"})
+    clean_configs.register_config("other", {"A": 1})  # no sources given
+
+    every = registry.execute("get_config_sources", {})
+    assert not _missing_keys(every, CONFIG_SOURCE_KEYS)
+    assert every["count"] == 2 and every["message"] is None and every["config_name"] is None
+    assert every["configs"] == {
+        "app": {"DEBUG": "env", "RETRIES": "default", "TIMEOUT": "file"},
+        "other": {"A": "default"},
+    }
+
+    one = registry.execute("get_config_sources", {"config_name": "app"})
+    assert not _missing_keys(one, CONFIG_SOURCE_KEYS)
+    assert one["count"] == 1 and one["config_name"] == "app" and one["name"] == "app"
+    assert one["configs"] == {"app": {"DEBUG": "env", "RETRIES": "default", "TIMEOUT": "file"}}
+    assert one["sources"] == one["configs"]["app"]  # the key the tool returned before M8 for one config
+
+    by_old_name = registry.execute("get_config_sources", {"name": "other"})
+    assert by_old_name["config_name"] == "other" and by_old_name["configs"] == {"other": {"A": "default"}}
+
+    unknown = registry.execute("get_config_sources", {"config_name": "no-such-config"})
+    assert not _missing_keys(unknown, CONFIG_SOURCE_KEYS)
+    assert unknown["error"] == "No config registered with name 'no-such-config'"  # the answer the tool gave before M8
+    assert unknown["count"] == 0 and unknown["configs"] == {} and unknown["config_name"] == "no-such-config"
+    assert "register_config" in unknown["message"]
+
+    properties, required = _schema_params("get_config_sources")
+    assert properties == {"config_name", "name"} and required == set()

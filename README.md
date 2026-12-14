@@ -398,7 +398,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_config_snapshot` | All registered config values (sensitive keys masked) |
-| `get_config_sources` | Config source hierarchy (env, file, defaults) with effective values |
+| `get_config_sources` | Where each key of each registered configuration comes from (`env`, `file`, `default`, `override`): the labels given to `register_config(name, config_dict, sources={key: source})`, a key without one reads `default`; every configuration or one by `config_name` |
 | `get_env_vars` | Dump os.environ with optional prefix filter; sensitive values are masked |
 
 ### Feature Flags Inspector
