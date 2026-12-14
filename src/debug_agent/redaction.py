@@ -129,10 +129,12 @@ def is_sensitive_key(key: str) -> bool:
 
 # ─── Value-pattern rules (M3 rule 4) ─────────────────────────────────────────
 
-_PEM_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
-_PEM_TRUNCATED_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$")
+# Headers of a PEM private key block. The blocks are paired by _redact_pem_blocks in one
+# left-to-right pass instead of a lazy ``[\s\S]*?`` regex, which rescanned the rest of the
+# string for every BEGIN header it could not close (quadratic on a long string that
+# repeats the header; M8 rule R).
+_PEM_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 
 _SENSITIVE_HEADER_LINE_RE = re.compile(
     r"(?im)^([ \t]*(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-API-Key)[ \t]*:[ \t]*)"
@@ -184,12 +186,35 @@ _CACHE_KEY_PREFIX_RE = re.compile(r"^([A-Za-z0-9_.-]{1,64}?)([:=])(.+)$")
 _CACHE_KEY_SENSITIVE_PREFIXES = frozenset({"session", "sess", "sid", "auth"})
 
 
+def _redact_pem_blocks(s: str) -> str:
+    """Mask every PEM private key block, and any BEGIN header left without an END.
+
+    Same result as replacing each ``BEGIN ... END`` block (a BEGIN takes the nearest
+    END after it) and then every remaining BEGIN header together with the rest of the
+    string. Each header is found once, so the work is linear in the length of *s*.
+    """
+    begin = _PEM_BEGIN_RE.search(s)
+    if begin is None:
+        return s
+    parts: list[str] = []
+    copied = 0
+    while begin is not None:
+        end = _PEM_END_RE.search(s, begin.end())
+        parts.append(s[copied:begin.start()])
+        parts.append(REDACTED)
+        if end is None:
+            return "".join(parts)
+        copied = end.end()
+        begin = _PEM_BEGIN_RE.search(s, copied)
+    parts.append(s[copied:])
+    return "".join(parts)
+
+
 def _redact_raw_text(text: str) -> str:
     """Apply all value-pattern redactions to a plain string (idempotent)."""
     s = text
     if "PRIVATE KEY-----" in s:
-        s = _PEM_BLOCK_RE.sub(REDACTED, s)
-        s = _PEM_TRUNCATED_RE.sub(REDACTED, s)
+        s = _redact_pem_blocks(s)
     if ":" in s:
         s = _SENSITIVE_HEADER_LINE_RE.sub(rf"\1{REDACTED}", s)
     if "eyJ" in s:
