@@ -52,6 +52,14 @@ def _r2_inputs() -> dict[str, object]:
     }
 
 
+def _expected_output(name: str, value):
+    """L3 is a JWT-like token under the M8 ruling (three segments, the second not ``eyJ``),
+    so it is masked; the other three inputs hold no secret and come back as the same object."""
+    if name == "L3":
+        return {"pad": REDACTED}
+    return value
+
+
 def _median_ms(value, runs: int = 5) -> float:
     redact_value(value)  # R1: warm process, the first run is not counted
     samples = []
@@ -66,7 +74,7 @@ def _median_ms(value, runs: int = 5) -> float:
 def test_m8_r_r2_input_is_within_the_bar(name):
     """R2/R3: each long-string input goes through redact_value in at most 200 ms."""
     value = _r2_inputs()[name]
-    assert redact_value(value) is value  # nothing to mask: the original object comes back
+    assert redact_value(value) == _expected_output(name, value)
     assert _median_ms(value) <= BAR_SECONDS * 1000
 
 

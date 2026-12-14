@@ -141,8 +141,13 @@ _SENSITIVE_HEADER_LINE_RE = re.compile(
     r"(?!\[REDACTED\][ \t]*$)(.+)$"
 )
 
+# A JWT-like token: starts with ``eyJ``, three or more base64url segments of at least four
+# characters, not immediately next to a letter, digit or underscore (a hyphen or a dot may
+# precede it). The second segment need not start with ``eyJ``: the payload of a plain JWT
+# does, the key, IV and ciphertext of an encrypted token do not (shared M8 ruling,
+# 2026-12-14; vectors in docs/design/probes/m8/jwt-vectors.json).
 _JWT_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"
+    r"(?<![A-Za-z0-9_])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?![A-Za-z0-9_])"
 )
 
 _SECRET_PREFIX_RE = re.compile(
