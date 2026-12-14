@@ -220,7 +220,7 @@ Answers "is this process starved?" - the first thing to check for latency in Kub
 ### Framework Inspector
 | Tool | Description |
 |------|-------------|
-| `get_routes` | List all registered web routes/endpoints |
+| `get_routes` | Every route the application registered, across FastAPI, Starlette and Flask apps (registered with `register_fastapi_app` or found as a module-level `app`): per route `framework`, `path` as written, `methods` in upper case and the handler `name`; `framework` selects one |
 | `get_middleware` | List registered middleware |
 | `get_installed_packages` | List installed packages from pip |
 | `get_environment_variables` | Environment variables (masked secrets) |

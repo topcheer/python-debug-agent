@@ -731,3 +731,128 @@ def test_m8_config_sources_every_config_and_one(clean_configs):
 
     properties, required = _schema_params("get_config_sources")
     assert properties == {"config_name", "name"} and required == set()
+
+
+# ---------- get_routes ----------
+
+ROUTES_KEYS = ["framework", "route_count", "routes", "message"]
+ROUTE_KEYS = ["framework", "path", "methods", "name"]
+
+
+@pytest.fixture
+def route_apps(monkeypatch):
+    """Registered and module-level apps of several frameworks; nothing left after the test."""
+    import sys
+
+    from debug_agent.inspectors import fastapi_ext
+
+    saved_apps = dict(fastapi_ext._registered_apps)
+    fastapi_ext._registered_apps.clear()
+    saved_modules = {name: sys.modules.get(name) for name in ("m8_routes_flask_app", "m8_routes_starlette_app")}
+    try:
+        yield fastapi_ext
+    finally:
+        fastapi_ext._registered_apps.clear()
+        fastapi_ext._registered_apps.update(saved_apps)
+        for name, mod in saved_modules.items():
+            sys.modules.pop(name, None)
+            if mod is not None:
+                sys.modules[name] = mod
+
+
+def _flask_app():
+    import flask
+
+    app = flask.Flask("m8app", static_folder=None)  # no automatic static route
+
+    @app.route("/users/<int:uid>")
+    def user(uid):
+        return str(uid)
+
+    @app.route("/orders", methods=["post", "GET"])
+    def orders():
+        return "[]"
+
+    return app
+
+
+def test_m8_routes_default_args_no_app(route_apps):
+    result = registry.execute("get_routes", {})
+    assert not _missing_keys(result, ROUTES_KEYS)
+    assert result["framework"] is None and result["route_count"] == 0 and result["routes"] == []
+    assert "register_fastapi_app" in result["message"]
+
+
+def test_m8_routes_lists_every_framework(route_apps):
+    import sys
+    import types
+
+    import fastapi
+    from starlette.applications import Starlette
+    from starlette.routing import Route
+
+    flask_module = types.ModuleType("m8_routes_flask_app")
+    flask_module.app = _flask_app()
+    sys.modules["m8_routes_flask_app"] = flask_module
+
+    api = fastapi.FastAPI()
+
+    @api.get("/items/{item_id}")
+    def read_item(item_id: int):
+        return {"item_id": item_id}
+
+    route_apps.register_fastapi_app("api", api)
+
+    async def healthz(request):
+        return b"ok"
+
+    starlette_module = types.ModuleType("m8_routes_starlette_app")
+    starlette_module.app = Starlette(routes=[Route("/healthz", healthz, methods=["GET", "HEAD"])])
+    sys.modules["m8_routes_starlette_app"] = starlette_module
+
+    result = registry.execute("get_routes", {})
+    assert not _missing_keys(result, ROUTES_KEYS)
+    assert result["message"] is None
+    assert result["framework"] is None  # routes come from several frameworks
+    assert result["route_count"] == len(result["routes"]) and result["route_count"] >= 4  # the frameworks add routes of their own
+    by_framework = {}
+    for route in result["routes"]:
+        assert not _missing_keys(route, ROUTE_KEYS)
+        by_framework.setdefault(route["framework"], []).append(route)
+    assert set(by_framework) == {"fastapi", "flask", "starlette"}
+
+    item = next(r for r in by_framework["fastapi"] if r["path"] == "/items/{item_id}")
+    assert item == {"framework": "fastapi", "path": "/items/{item_id}", "methods": ["GET"], "name": "read_item", "endpoint": "read_item"}
+
+    users = next(r for r in by_framework["flask"] if r["path"] == "/users/<int:uid>")
+    assert users == {"framework": "flask", "path": "/users/<int:uid>", "methods": ["GET"], "name": "user", "endpoint": "user"}
+    orders = next(r for r in by_framework["flask"] if r["path"] == "/orders")
+    assert orders["methods"] == ["GET", "POST"]  # upper case, sorted, without the automatic HEAD and OPTIONS
+
+    (healthz_route,) = by_framework["starlette"]
+    assert healthz_route == {"framework": "starlette", "path": "/healthz", "methods": ["GET", "HEAD"], "name": "healthz", "endpoint": "healthz"}
+
+
+def test_m8_routes_framework_filter(route_apps):
+    import sys
+    import types
+
+    flask_module = types.ModuleType("m8_routes_flask_app")
+    flask_module.app = _flask_app()
+    sys.modules["m8_routes_flask_app"] = flask_module
+
+    only = registry.execute("get_routes", {"framework": "flask"})
+    assert not _missing_keys(only, ROUTES_KEYS)
+    assert only["framework"] == "flask" and only["message"] is None
+    assert sorted(route["path"] for route in only["routes"]) == ["/orders", "/users/<int:uid>"]
+
+    nothing = registry.execute("get_routes", {"framework": "starlette"})
+    assert nothing["framework"] is None and nothing["routes"] == [] and nothing["route_count"] == 0
+    assert "starlette" in nothing["message"]
+
+    unknown = registry.execute("get_routes", {"framework": "rails"})
+    assert unknown["routes"] == [] and "rails" in unknown["message"]
+    assert "fastapi" in unknown["message"] and "flask" in unknown["message"]
+
+    properties, required = _schema_params("get_routes")
+    assert properties == {"framework"} and required == set()

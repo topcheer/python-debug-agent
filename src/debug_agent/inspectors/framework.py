@@ -67,31 +67,127 @@ def _walk_module_objects():
                 continue
 
 
-@debug_tool("get_routes", "List all registered web routes/endpoints with methods and paths")
-def get_routes() -> dict:
-    ftype, app = _find_app()
-    if not app:
-        return {"error": "No supported web framework app found"}
+_ROUTE_FRAMEWORKS = ("fastapi", "flask", "starlette")  # the frameworks this port lists routes of
 
-    routes = []
-    if ftype == "fastapi":
-        for route in app.routes:
-            if hasattr(route, "methods") and hasattr(route, "path"):
-                routes.append({
-                    "path": route.path,
-                    "methods": list(route.methods or set()),
-                    "name": getattr(route, "name", ""),
-                    "endpoint": getattr(route, "endpoint", "").__name__ if hasattr(getattr(route, "endpoint", ""), "__name__") else "",
-                })
+
+def _find_apps(framework: str | None = None) -> list[tuple[str, Any]]:
+    """Every web application whose routes this port can list: ``(framework, app)`` pairs.
+
+    Applications registered with ``register_fastapi_app`` come first, then the ones
+    found as attributes of loaded modules. One application is listed once.
+    """
+    apps: dict[int, tuple[str, Any]] = {}
+    wanted = set(_ROUTE_FRAMEWORKS) if not framework else {framework}
+
+    def add(ftype: str, app: Any) -> None:
+        if app is not None and ftype in wanted and id(app) not in apps:
+            apps[id(app)] = (ftype, app)
+
+    if wanted & {"fastapi", "starlette"}:
+        try:
+            from debug_agent.inspectors.fastapi_ext import _registered_apps
+
+            for app in list(_registered_apps.values()):
+                add("fastapi" if _is_instance(app, _fastapi_class()) else "starlette", app)
+        except Exception:
+            pass
+
+    classes: list[tuple[str, type]] = []
+    for ftype, cls in (("fastapi", _fastapi_class()), ("starlette", _starlette_class()), ("flask", _flask_class())):
+        if cls is not None and ftype in wanted:
+            classes.append((ftype, cls))
+    for obj in _walk_module_objects():  # FastAPI is a Starlette: it is recognised first
+        for ftype, cls in classes:
+            if _is_instance(obj, cls):
+                add(ftype, obj)
+                break
+    return list(apps.values())
+
+
+def _fastapi_class() -> type | None:
+    try:
+        import fastapi
+        return fastapi.FastAPI
+    except ImportError:
+        return None
+
+
+def _starlette_class() -> type | None:
+    try:
+        from starlette.applications import Starlette
+        return Starlette
+    except ImportError:
+        return None
+
+
+def _flask_class() -> type | None:
+    try:
+        import flask
+        return flask.Flask
+    except ImportError:
+        return None
+
+
+def _routes_of(ftype: str, app: Any) -> list[dict[str, Any]]:
+    """The routes of one application under the contract of get_routes (M8)."""
+    routes: list[dict[str, Any]] = []
+    if ftype in ("fastapi", "starlette"):
+        for route in getattr(app, "routes", []):
+            if not (hasattr(route, "methods") and hasattr(route, "path")):
+                continue  # a mount or a web socket endpoint: no methods to report
+            endpoint = getattr(route, "endpoint", None)
+            endpoint_name = getattr(endpoint, "__name__", "") if endpoint is not None else ""
+            routes.append({
+                "framework": ftype,
+                "path": route.path,
+                "methods": sorted({str(m).upper() for m in (route.methods or set())}),
+                "name": getattr(route, "name", None) or endpoint_name or None,
+                "endpoint": endpoint_name,  # the key the tool had before M8
+            })
     elif ftype == "flask":
         for rule in app.url_map.iter_rules():
             routes.append({
+                "framework": "flask",
                 "path": str(rule),
-                "methods": sorted(rule.methods - {"HEAD", "OPTIONS"}),
-                "endpoint": rule.endpoint,
+                "methods": sorted(str(m).upper() for m in rule.methods - {"HEAD", "OPTIONS"}),
+                "name": rule.endpoint,
+                "endpoint": rule.endpoint,  # the key the tool had before M8
             })
+    return routes
 
-    return {"framework": ftype, "route_count": len(routes), "routes": routes}
+
+@debug_tool(
+    "get_routes",
+    "Every route the application registered, across frameworks: path, methods and handler name",
+    {"framework": ToolParam("Only this framework (fastapi, flask, starlette). Omitted: every one.", required=False)},
+)
+def get_routes(framework: str | None = None) -> dict:
+    wanted = str(framework).lower() if framework else None
+    if wanted is not None and wanted not in _ROUTE_FRAMEWORKS:
+        routes: list[dict[str, Any]] = []
+        message = f"Unknown framework '{framework}'. This port lists the routes of: {', '.join(_ROUTE_FRAMEWORKS)}."
+    else:
+        routes = [route for ftype, app in _find_apps(wanted) for route in _routes_of(ftype, app)]
+        if routes:
+            message = None
+        elif wanted:
+            message = (
+                f"No {wanted} application with routes was found. Register a FastAPI app with "
+                "register_fastapi_app(name, app), or load the module that holds the application."
+            )
+        else:
+            message = (
+                "No web application was found. Register a FastAPI app with register_fastapi_app(name, app), "
+                "or load the module that holds the application (a module-level `app`)."
+            )
+
+    frameworks = sorted({route["framework"] for route in routes})
+    return {
+        "framework": frameworks[0] if len(frameworks) == 1 else None,
+        "route_count": len(routes),
+        "routes": routes,
+        "message": message,
+    }
 
 
 def _format_middleware_entry(entry: Any) -> str:
