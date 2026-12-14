@@ -206,19 +206,51 @@ def _compute_dbsize(info: dict) -> int:
 
 @debug_tool(
     "get_redis_latency",
-    "Measure Redis PING latency over 10 samples (min/avg/max in ms) for each registered client",
+    "Measure Redis PING latency (min, avg, max in ms) over `samples` PINGs for each registered client",
+    {
+        "client_name": ToolParam("Only this client. Omitted: every registered client.", required=False),
+        "samples": ToolParam("Number of PING samples to take per client (default 10, 1 to 50)", required=False),
+    },
 )
 def get_redis_latency(
-    samples: int = ToolParam("Number of PING samples to take (default 10, max 50)", required=False, default=10),
+    client_name: str | None = None,
+    samples: int = ToolParam(
+        "Number of PING samples to take per client (default 10, 1 to 50)", required=False, default=10
+    ),
 ) -> dict:
     clients = _ensure_clients()
     if clients is None:
-        return {"error": "redis-py is not installed"}
+        return {
+            "error": "redis-py is not installed",
+            "registered_count": 0,
+            "client_count": 0,
+            "clients": [],
+            "message": (
+                "redis-py is not installed in this process, so there is no Redis client to measure. "
+                "Install the redis package and register the client with register_redis_client(name, client)."
+            ),
+        }
+
+    registered = len(clients)
+    if client_name:
+        if client_name not in clients:
+            return {
+                "registered_count": registered,
+                "client_count": registered,
+                "clients": [],
+                "message": (
+                    f"No Redis client is registered under the name '{client_name}'. "
+                    "Register it with register_redis_client(name, client)."
+                ),
+            }
+        clients = {client_name: clients[client_name]}
 
     if not clients:
         return {
             "message": "No Redis clients registered. Call register_redis_client(name, client) to register one.",
             "registered_count": 0,
+            "client_count": 0,
+            "clients": [],
         }
 
     n = _coerce_int(samples, default=10, maximum=REDIS_LATENCY_MAX_SAMPLES)
@@ -229,10 +261,12 @@ def get_redis_latency(
     for name, client in clients.items():
         latencies: list[float] = []
         errors = 0
+        budget_exceeded = False
         for _ in range(n):
             budget_left = deadline - time.monotonic()
             if budget_left <= 0 or (ctx is not None and ctx.is_cancelled()):
                 errors += 1
+                budget_exceeded = budget_left <= 0
                 break
             ping_timeout = min(REDIS_PING_TIMEOUT_SECONDS, budget_left)
             start = time.perf_counter()
@@ -242,20 +276,31 @@ def get_redis_latency(
             except Exception:
                 errors += 1
 
+        entry: dict[str, Any] = {
+            "name": name,
+            "samples": len(latencies),
+            "errors": errors,
+            "successful_pings": len(latencies),
+            "failed_pings": errors,
+            "budget_exceeded": budget_exceeded,
+        }
         if latencies:
-            entry = {
-                "name": name,
-                "samples": len(latencies),
-                "errors": errors,
+            entry.update({
                 "min_ms": round(min(latencies), 3),
                 "avg_ms": round(sum(latencies) / len(latencies), 3),
                 "max_ms": round(max(latencies), 3),
-            }
+                "error": None,
+            })
         else:
-            entry = {"name": name, "samples": 0, "errors": errors, "error": "All PING attempts failed"}
+            entry.update({"min_ms": None, "avg_ms": None, "max_ms": None, "error": "All PING attempts failed"})
         result.append(entry)
 
-    return {"registered_count": len(clients), "clients": result}
+    return {
+        "registered_count": registered,
+        "client_count": registered,
+        "clients": result,
+        "message": None,
+    }
 
 
 @debug_tool(

@@ -260,7 +260,7 @@ def _end_tracking(response):
 | `get_redis_info` | Redis server info: memory, clients, persistence |
 | `get_redis_config` | Redis runtime configuration (CONFIG GET) |
 | `get_redis_pool_stats` | Get redis-py ConnectionPool stats (created, in-use, available, max) for each registered client |
-| `get_redis_latency` | Measure Redis PING latency over 10 samples (min/avg/max in ms) for each registered client |
+| `get_redis_latency` | Measure Redis PING latency over `samples` PINGs (default 10, max 50; min/avg/max in ms, successful and failed pings) for each registered client; `client_name` selects one |
 
 ### Django Inspector
 | Tool | Description |

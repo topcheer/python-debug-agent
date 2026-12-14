@@ -17,7 +17,7 @@ import types
 import pytest
 
 from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
-from debug_agent.inspectors import pool_inspector, security_inspector
+from debug_agent.inspectors import pool_inspector, redis as redis_inspector, security_inspector
 from debug_agent.tool_registry import registry
 
 
@@ -404,3 +404,93 @@ def test_m8_cors_config_agent_policy_with_an_origin_and_a_key(clean_cors, monkey
 
     properties, required = _schema_params("get_cors_config")
     assert properties == set() and required == set()
+
+
+# ---------- get_redis_latency ----------
+
+REDIS_LATENCY_KEYS = ["client_count", "clients", "message"]
+REDIS_LATENCY_CLIENT_KEYS = [
+    "name", "samples", "successful_pings", "failed_pings", "min_ms", "avg_ms", "max_ms", "error", "budget_exceeded",
+]
+
+
+class _FastRedis:
+    def ping(self):
+        return True
+
+
+class _HangingRedis:
+    def ping(self):
+        raise ConnectionError("connection refused")
+
+
+@pytest.fixture
+def clean_redis(monkeypatch):
+    saved = dict(redis_inspector._registered_redis_clients)
+    redis_inspector._registered_redis_clients.clear()
+    monkeypatch.setattr(redis_inspector, "_redis_available", lambda: True)
+    try:
+        yield redis_inspector
+    finally:
+        redis_inspector._registered_redis_clients.clear()
+        redis_inspector._registered_redis_clients.update(saved)
+
+
+def test_m8_redis_latency_default_args_nothing_registered(clean_redis):
+    result = registry.execute("get_redis_latency", {})
+    assert not _missing_keys(result, REDIS_LATENCY_KEYS)
+    assert result["client_count"] == 0 and result["clients"] == []
+    assert result["registered_count"] == 0  # the key the tool had before M8
+    assert "register_redis_client" in result["message"]
+
+
+def test_m8_redis_latency_without_redis_py(monkeypatch):
+    monkeypatch.setattr(redis_inspector, "_redis_available", lambda: False)
+    result = registry.execute("get_redis_latency", {})
+    assert not _missing_keys(result, REDIS_LATENCY_KEYS)
+    assert result["error"] == "redis-py is not installed"  # the answer the tool gave before M8
+    assert result["client_count"] == 0 and result["clients"] == [] and result["registered_count"] == 0
+    assert "redis" in result["message"]
+
+
+def test_m8_redis_latency_measures_each_client(clean_redis):
+    clean_redis.register_redis_client("fast", _FastRedis())
+    clean_redis.register_redis_client("down", _HangingRedis())
+
+    result = registry.execute("get_redis_latency", {"samples": 5})
+    assert not _missing_keys(result, REDIS_LATENCY_KEYS)
+    assert result["message"] is None and result["client_count"] == 2 and result["registered_count"] == 2
+    by_name = {entry["name"]: entry for entry in result["clients"]}
+    assert sorted(by_name) == ["down", "fast"]
+
+    fast = by_name["fast"]
+    assert not _missing_keys(fast, REDIS_LATENCY_CLIENT_KEYS)
+    assert fast["samples"] == 5 and fast["successful_pings"] == 5 and fast["failed_pings"] == 0
+    assert fast["errors"] == 0  # the key the tool had before M8
+    assert fast["min_ms"] <= fast["avg_ms"] <= fast["max_ms"] and fast["max_ms"] >= 0
+    assert all(round(v, 3) == v for v in (fast["min_ms"], fast["avg_ms"], fast["max_ms"]))  # 3 decimals
+    assert fast["error"] is None and fast["budget_exceeded"] is False
+
+    down = by_name["down"]
+    assert not _missing_keys(down, REDIS_LATENCY_CLIENT_KEYS)
+    assert down["samples"] == 0 and down["successful_pings"] == 0 and down["failed_pings"] == 5 and down["errors"] == 5
+    assert down["min_ms"] is None and down["avg_ms"] is None and down["max_ms"] is None
+    assert down["error"] == "All PING attempts failed" and down["budget_exceeded"] is False
+
+
+def test_m8_redis_latency_client_name_and_schema(clean_redis):
+    clean_redis.register_redis_client("a", _FastRedis())
+    clean_redis.register_redis_client("b", _FastRedis())
+
+    only = registry.execute("get_redis_latency", {"client_name": "a", "samples": 2})
+    assert [entry["name"] for entry in only["clients"]] == ["a"]
+    assert only["client_count"] == 2 and only["registered_count"] == 2  # every registered client counts
+    assert only["clients"][0]["samples"] == 2
+
+    unknown = registry.execute("get_redis_latency", {"client_name": "no-such-client"})
+    assert not _missing_keys(unknown, REDIS_LATENCY_KEYS)
+    assert unknown["clients"] == [] and "no-such-client" in unknown["message"]
+    assert "register_redis_client" in unknown["message"]
+
+    properties, required = _schema_params("get_redis_latency")
+    assert properties == {"client_name", "samples"} and required == set()
