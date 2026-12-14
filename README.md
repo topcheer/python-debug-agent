@@ -1,8 +1,8 @@
 # Python Debug Agent
 
 [![debug-agent-py](https://img.shields.io/pypi/v/debug-agent-py.svg)](https://pypi.org/project/debug-agent-py/)
-![Tools](https://img.shields.io/badge/tools-119-blue)
-![Inspectors](https://img.shields.io/badge/inspectors-41-green)
+![Tools](https://img.shields.io/badge/tools-120-blue)
+![Inspectors](https://img.shields.io/badge/inspectors-42-green)
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
 ![PyPI](https://img.shields.io/badge/PyPI-debug--agent--py-3776AB)
 
