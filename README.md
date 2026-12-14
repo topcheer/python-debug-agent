@@ -144,9 +144,9 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 
 ## Features
 
-- **Streaming AI responses** with real-time tool call badges (pending / success / error)
+- **Streaming AI responses** with stop generation (button and `Esc`), 15-second SSE heartbeats, server-side disconnect checkpoints with paired tool history, and real-time tool call badges (pending / success / error; collapses after two rows with `+N`)
 - **Context compression** — automatically summarizes old conversation when token limit is approached
-- **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists)
+- **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists), built-in syntax highlighting (JSON, SQL, shell, logs), and mobile layout support (safe areas, on-screen keyboard follow, 44x44 touch targets, horizontal code scroll)
 - **Max tool rounds** (25) with forced final summary when limit is reached
 - **119 diagnostic tools** across **41 inspectors** (115 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Works with Flask, FastAPI, Starlette and Django
