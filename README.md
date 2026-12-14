@@ -157,7 +157,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 ### Memory Inspector
 | Tool | Description |
 |------|-------------|
-| `get_tracemalloc_stats` | Python tracemalloc top allocations by file/line |
+| `get_tracemalloc_stats` | Where the traced memory sits: the sites (`function`, `file`, `line`, `bytes`, `count`) with the most bytes, most first, `limit` at most (default 20, 1 to 200); `available` is false while the host has not switched tracemalloc on (the tool never switches it on itself), and it says how; `window_seconds` and `since` are null (tracemalloc counts everything since it started), `sampled` is false; `traced_memory_mb`, `peak_memory_mb`, `top_allocations`, `total_traced_blocks` stay |
 | `get_object_counts` | Count objects by type via gc |
 | `get_ref_cycles` | Count reference cycles detected by gc |
 
