@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import sys
 import threading
 import time
@@ -197,9 +199,10 @@ def test_m8_warnings_lists_newest_last_and_filters_by_category(clean_warnings, m
 
 HOTSPOT_KEYS = [
     "available", "status", "duration_seconds", "window_seconds", "started_at", "ended_at", "total_exceptions",
-    "control_flow_exceptions", "hotspots", "truncated", "message", "error",
+    "control_flow_exceptions", "agent_exceptions", "hotspots", "truncated", "message", "error",
 ]
-HOTSPOT_ENTRY_KEYS = ["file", "line", "function", "exception", "count"]
+AGENT_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(inspectors.__file__)))  # .../debug_agent
+HOTSPOT_ENTRY_KEYS = ["file", "line", "function", "exception", "count", "agent"]
 
 needs_monitoring = pytest.mark.skipif(sys.version_info < (3, 12), reason="sys.monitoring exists from Python 3.12")
 
@@ -231,20 +234,23 @@ class _Raiser(threading.Thread):
             _raise_and_catch(500)
 
 
-def _loop_and_generator_work() -> int:
-    total = 0
-    for _ in range(5):
-        total += 1
-    generator = (x for x in range(1))
-    next(generator)
+def _control_flow_work() -> int:
+    """Raises the language's control-flow exceptions the way every supported version reports them.
+
+    An explicit next() past the end of an iterator raises StopIteration on 3.12 to 3.15. Closing a
+    suspended generator throws GeneratorExit into it: 3.12 reports it as a raise, 3.14 and later do
+    not, so the test does not depend on it. (A for loop's end is not reported on any version.)
+    """
+    iterator = iter([1])
+    next(iterator)
     try:
-        next(generator)  # the end of the generator: StopIteration
+        next(iterator)
     except StopIteration:
         pass
     suspended = (x for x in range(10))
     next(suspended)
-    suspended.close()  # GeneratorExit, thrown into a generator that is still running
-    return total
+    suspended.close()
+    return 1
 
 
 @pytest.fixture
@@ -304,7 +310,7 @@ def test_m8_hotspots_keep_control_flow_exceptions_apart(monitoring_free):
 
     def work():
         while not stop.is_set():
-            _loop_and_generator_work()
+            _control_flow_work()
 
     thread = threading.Thread(target=work, daemon=True)
     thread.start()
@@ -315,13 +321,22 @@ def test_m8_hotspots_keep_control_flow_exceptions_apart(monitoring_free):
         thread.join(timeout=5)
 
     assert result["available"] is True and result["status"] == "completed"
-    assert result["total_exceptions"] >= 3
-    assert result["control_flow_exceptions"]["StopIteration"] >= 1 and result["control_flow_exceptions"]["GeneratorExit"] >= 1
+    assert result["total_exceptions"] >= 1
+    # StopIteration is reported by every version the tool runs on; GeneratorExit only by some.
+    assert result["control_flow_exceptions"]["StopIteration"] >= 1
+    assert set(result["control_flow_exceptions"]) == set(monitoring_free.CONTROL_FLOW_EXCEPTIONS)
     assert not ({h["exception"] for h in result["hotspots"]} & set(monitoring_free.CONTROL_FLOW_EXCEPTIONS))
-    # every exception counted is either a control-flow one or at a listed raise site
-    listed = sum(result["control_flow_exceptions"].values()) + sum(h["count"] for h in result["hotspots"])
+    # every exception counted is a control-flow one, the agent's own, or at a listed raise site
+    listed = (
+        sum(result["control_flow_exceptions"].values()) + sum(h["count"] for h in result["hotspots"])
+        + (0 if monitoring_free_includes_agent(result) else result["agent_exceptions"])
+    )
     assert listed == result["total_exceptions"] or result["truncated"] is True
     assert "never listed" in result["python"]["control_flow_note"]
+
+
+def monitoring_free_includes_agent(result):
+    return result["python"].get("include_agent") is True
 
 
 @needs_monitoring
@@ -346,7 +361,7 @@ def test_m8_hotspots_do_not_take_a_taken_tool_id_and_give_theirs_back(monitoring
         assert monitoring.get_tool(tool_id) is None  # untouched
 
     # A failure after the window still gives the id back.
-    def _boom(session, limit):
+    def _boom(session, limit, include_agent):
         raise RuntimeError("summarizing blew up")
 
     monkeypatch.setattr(monitoring_free, "_summarize", _boom)
@@ -403,4 +418,101 @@ def test_m8_hotspots_one_window_at_a_time(monitoring_free):
         assert sys.monitoring.get_tool(tool_id) is None
 
     properties, required = _schema_params("get_exception_hotspots")
-    assert properties == {"duration_seconds", "limit"} and required == set()
+    assert properties == {"duration_seconds", "limit", "include_agent"} and required == set()
+
+
+def _raise_through_frames() -> None:
+    def inner():
+        raise RuntimeError("raised deep, caught at the top")
+
+    def middle():
+        inner()
+
+    try:
+        middle()
+    except RuntimeError:
+        pass
+
+
+@needs_monitoring
+def test_m8_hotspots_count_a_propagating_exception_once(monitoring_free):
+    stop = threading.Event()
+
+    def work():
+        while not stop.is_set():
+            _raise_through_frames()
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    try:
+        result = registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+    ours = [h for h in result["hotspots"] if h["exception"] == "RuntimeError"]
+    assert len(ours) == 1, ours  # one raise, one site: not one more per frame it passed through
+    # the qualified name names the enclosing function too (3.11+)
+    assert ours[0]["function"].endswith("inner") and ours[0]["line"] == _raise_through_frames.__code__.co_firstlineno + 2
+    assert ours[0]["count"] >= 200
+
+
+def _agent_noise() -> None:
+    # Raises ValueError inside the agent's own code (positive_int coerces the argument and
+    # catches it): a tool call with a bad argument, as a model may send one.
+    registry.execute("get_recent_logs", {"limit": "not-a-number"})
+
+
+class _Noise(threading.Thread):
+    def __init__(self, work):
+        super().__init__(name="m8-noise", daemon=True)
+        self.work = work
+        self.stop = threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            for _ in range(50):
+                self.work()
+
+
+@needs_monitoring
+def test_m8_hotspots_hide_the_agent_own_exceptions_by_default(monitoring_free):
+    raiser = _Raiser()
+    raiser.start()
+    noise = _Noise(_agent_noise)
+    noise.start()
+    try:
+        hidden = registry.execute("get_exception_hotspots", {"duration_seconds": 1, "limit": 200})
+        shown = registry.execute("get_exception_hotspots", {"duration_seconds": 1, "limit": 200, "include_agent": True})
+    finally:
+        raiser.stop.set()
+        noise.stop.set()
+        raiser.join(timeout=5)
+        noise.join(timeout=5)
+
+    for result in (hidden, shown):
+        assert not _missing_keys(result, HOTSPOT_KEYS)
+        assert result["available"] is True and result["agent_exceptions"] >= 50, result["agent_exceptions"]
+        assert result["python"]["include_agent"] is (result is shown)
+        assert "agent_exceptions" in result["python"]["total_exceptions_note"]
+    # By default the agent's own raise sites are not hot spots; the host's are.
+    assert not any(h["agent"] for h in hidden["hotspots"]), hidden["hotspots"]
+    assert all(h["agent"] is False for h in hidden["hotspots"])
+    assert any(h["function"] == "_raise_and_catch" and h["agent"] is False for h in hidden["hotspots"])
+    assert not any((h["file"] or "").startswith(AGENT_PACKAGE_DIR) for h in hidden["hotspots"])
+    # include_agent brings them back, marked as the agent's; the count is the same either way.
+    agent_sites = [h for h in shown["hotspots"] if h["agent"]]
+    assert agent_sites and any(h["function"] == "positive_int" for h in agent_sites), agent_sites
+    assert all((h["file"] or "").startswith(AGENT_PACKAGE_DIR) for h in shown["hotspots"] if h["function"] == "positive_int")
+    # Most of the agent's exceptions are raised in library code the agent led to (the pool's
+    # queue, inspect, os): the rule looks at the stack, not only at the raise site.
+    assert any(not (h["file"] or "").startswith(AGENT_PACKAGE_DIR) for h in agent_sites), agent_sites
+    assert sum(h["count"] for h in agent_sites) == shown["agent_exceptions"]  # each window counts its own
+    # total_exceptions counts every raise of the window: the host's, the agent's and the control-flow ones.
+    for result in (hidden, shown):
+        listed = sum(result["control_flow_exceptions"].values()) + sum(h["count"] for h in result["hotspots"])
+        listed += 0 if result["python"]["include_agent"] else result["agent_exceptions"]
+        assert listed == result["total_exceptions"], (listed, result["total_exceptions"], result["truncated"])
+
+    properties, required = _schema_params("get_exception_hotspots")
+    assert properties == {"duration_seconds", "limit", "include_agent"} and required == set()

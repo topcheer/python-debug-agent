@@ -1,9 +1,14 @@
 """Exception hot spots: where the exceptions of a window are raised, handled or not (M8 step 3).
 
 Built on ``sys.monitoring`` (Python 3.12+). One window at a time: the tool registers its
-callback for the RAISE event, counts for ``duration_seconds``, and gives everything back
-(window closed, tool id freed) whatever happens in between. A raise that happens inside C
-at a Python call (``next(it)``, ``d[k]``) is counted at that call.
+callbacks for the RAISE and EXCEPTION_HANDLED events, counts for ``duration_seconds``, and gives
+everything back (window closed, tool id freed) whatever happens in between. A raise that happens
+inside C at a Python call (``next(it)``, ``d[k]``) is counted at that call. An exception is counted
+once, where it is raised: the RAISE event fires again for every frame it leaves on its way out.
+
+The agent's own exceptions are noise for whoever looks at the host: a raise whose site is in the
+debug_agent package, or that happens in code the agent led to (the queue the agent polls), is
+counted under ``agent_exceptions`` and kept out of ``hotspots`` unless ``include_agent`` is true.
 
 The tool ids 0 (debugger), 1 (coverage) and 2 (profiler) are never taken, nor is an id another
 tool holds: when none is free the tool answers ``available: false`` and names the holders.
@@ -16,6 +21,7 @@ from __future__ import annotations
 
 import bisect
 import dis
+import os
 import sys
 import threading
 import time
@@ -30,6 +36,11 @@ TOOL_NAME = "debug-agent-exception-hotspots"
 TOOL_ID_CANDIDATES = (3, 4, 5)
 CONTROL_FLOW_EXCEPTIONS = ("StopIteration", "StopAsyncIteration", "GeneratorExit")
 
+# The debug_agent package: a raise whose site is in it, or that happens in code the agent led
+# to, is the agent's own and is kept out of the hot spots unless include_agent is true.
+AGENT_PACKAGE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AGENT_STACK_FRAMES = 64  # how far up a raise's stack the agent's code is looked for
+
 DURATION_DEFAULT = 3
 DURATION_MAX = 30
 LIMIT_DEFAULT = 20
@@ -39,7 +50,8 @@ _MONITORING = getattr(sys, "monitoring", None)
 
 _lock = threading.Lock()
 _active: dict[str, Any] | None = None  # the window that is open, if any
-_line_cache: dict[int, tuple[Any, dict[int, int | None]]] = {}
+_line_cache: dict[int, tuple[Any, list[tuple[int, int]]]] = {}  # id(code) -> (code, [(offset, line)])
+_agent_code_cache: dict[int, tuple[Any, bool]] = {}  # id(code) -> (code, is the agent's own)
 
 
 def _iso_now() -> str:
@@ -65,6 +77,38 @@ def _free_tool_id() -> int | None:
         if _MONITORING.get_tool(tool_id) is None:
             return tool_id
     return None
+
+
+def _is_agent_code(code: Any) -> bool:
+    """Whether *code* was compiled from a file of the debug_agent package (cached per code object)."""
+    cached = _agent_code_cache.get(id(code))
+    if cached is None or cached[0] is not code:
+        try:
+            filename = os.path.abspath(code.co_filename)
+            owned = filename == AGENT_PACKAGE_DIR or filename.startswith(AGENT_PACKAGE_DIR + os.sep)
+        except Exception:
+            owned = False
+        cached = (code, owned)
+        if len(_agent_code_cache) > 4096:
+            _agent_code_cache.clear()
+        _agent_code_cache[id(code)] = cached
+    return cached[1]
+
+
+def _raised_in_agent(frame: Any) -> bool:
+    """Whether the raise at *frame* is the agent's own: its site, or the code that led to it, is
+    the agent's. Walked once per raise site and caller per window, not once per exception."""
+    f = frame
+    remaining = AGENT_STACK_FRAMES
+    while f is not None and remaining > 0:
+        try:
+            if _is_agent_code(f.f_code):
+                return True
+        except Exception:
+            return False
+        f = f.f_back
+        remaining -= 1
+    return False
 
 
 def _line_of(code: Any, offset: int) -> int | None:
@@ -132,19 +176,44 @@ def _open_window(duration: float) -> dict[str, Any]:
             "duration": duration,
             "started_at": _iso_now(),
             "started": time.monotonic(),
-            "counts": {},
+            "counts": {},  # (code, offset, exception type, caller's code) -> raises at that site from that caller
+            "agent_flags": {},  # the same key -> whether the raise is the agent's own
+            "open_exceptions": {},  # thread -> the exception that is spreading there, until it is handled
         }
-        counts: dict[tuple[Any, int, str], int] = session["counts"]
+        counts: dict[tuple[Any, int, str, int], int] = session["counts"]
+        agent_flags: dict[tuple[Any, int, str, int], bool] = session["agent_flags"]
+        open_exceptions: dict[int, BaseException | None] = session["open_exceptions"]
 
         def on_raise(code: Any, instruction_offset: int, exc_value: BaseException) -> None:
-            # The only thing done per exception: one dictionary update.
-            key = (code, instruction_offset, type(exc_value).__name__)
+            # Per exception: an identity check and a few dictionary operations, nothing else. The
+            # RAISE event also fires for every frame the exception leaves on its way out; only
+            # the first one is the raise, the rest is the same object spreading (it is kept here
+            # until EXCEPTION_HANDLED, so its identity cannot be reused by a younger exception).
+            ident = threading.get_ident()
+            if open_exceptions.get(ident) is exc_value:
+                return
+            open_exceptions[ident] = exc_value
+            try:
+                frame = sys._getframe(1)
+            except ValueError:
+                frame = None
+            caller = frame.f_back if frame is not None else None
+            key = (code, instruction_offset, type(exc_value).__name__, id(caller.f_code) if caller is not None else 0)
             counts[key] = counts.get(key, 0) + 1
+            if key not in agent_flags:
+                agent_flags[key] = _raised_in_agent(frame)
+
+        def on_handled(code: Any, instruction_offset: int, exc_value: BaseException) -> None:
+            # The exception found its handler: a later raise of the same object is a new raise.
+            ident = threading.get_ident()
+            if open_exceptions.get(ident) is exc_value:
+                open_exceptions[ident] = None
 
         _register(tool_id)
         try:
             _MONITORING.register_callback(tool_id, _MONITORING.events.RAISE, on_raise)
-            _MONITORING.set_events(tool_id, _MONITORING.events.RAISE)
+            _MONITORING.register_callback(tool_id, _MONITORING.events.EXCEPTION_HANDLED, on_handled)
+            _MONITORING.set_events(tool_id, _MONITORING.events.RAISE | _MONITORING.events.EXCEPTION_HANDLED)
         except BaseException:
             try:
                 _free(tool_id)
@@ -175,25 +244,40 @@ def _close_window(session: dict[str, Any]) -> None:
             _active = None
 
 
-def _summarize(session: dict[str, Any], limit: int) -> dict[str, Any]:
-    """Turn the counts into hot spots; control-flow exceptions apart."""
+def _summarize(session: dict[str, Any], limit: int, include_agent: bool = False) -> dict[str, Any]:
+    """Turn the counts into hot spots; control-flow exceptions apart, the agent's own apart too."""
     sites: dict[tuple[Any, ...], int] = {}
+    agent_sites: dict[tuple[Any, ...], int] = {}
+    site_is_agent: dict[tuple[Any, ...], bool] = {}  # a site listed with include_agent: the agent's own
     control = {name: 0 for name in CONTROL_FLOW_EXCEPTIONS}
     total = 0
-    for (code, offset, exception), count in session["counts"].items():
+    agent_total = 0
+    agent_flags = session["agent_flags"]
+    for key, count in session["counts"].items():
+        code, offset, exception = key[0], key[1], key[2]
         total += count
         if exception in control:
             control[exception] += count
             continue
         file, line, function = _site(code, offset)
-        key = (file, line, function, exception)
-        sites[key] = sites.get(key, 0) + count
+        site = (file, line, function, exception)
+        own = agent_flags.get(key, False)
+        if own:
+            agent_total += count
+        bucket = agent_sites if own and not include_agent else sites
+        bucket[site] = bucket.get(site, 0) + count
+        if own:
+            site_is_agent[site] = True
     ordered = sorted(sites.items(), key=lambda item: (-item[1], str(item[0][0]), item[0][1] or 0, str(item[0][2]), item[0][3]))
     return {
         "total": total,
         "control": control,
+        "agent_total": agent_total,
         "entries": [
-            {"file": file, "line": line, "function": function, "exception": exception, "count": count}
+            {
+                "file": file, "line": line, "function": function, "exception": exception, "count": count,
+                "agent": site_is_agent.get((file, line, function, exception), False),
+            }
             for (file, line, function, exception), count in ordered
         ],
         "truncated": len(ordered) > limit,
@@ -210,6 +294,7 @@ def _answer(status: str, message: str | None, **extra: Any) -> dict[str, Any]:
         "ended_at": None,
         "total_exceptions": None,
         "control_flow_exceptions": {name: 0 for name in CONTROL_FLOW_EXCEPTIONS},
+        "agent_exceptions": None,
         "hotspots": None,
         "truncated": False,
         "message": message,
@@ -221,17 +306,26 @@ def _answer(status: str, message: str | None, **extra: Any) -> dict[str, Any]:
 
 @debug_tool(
     "get_exception_hotspots",
-    "Count the exceptions raised in a window, handled or not, by raise site (file, line, function, type); Python 3.12+",
+    "Count the exceptions raised in a window, handled or not, by raise site (file, line, function, type), the agent's own apart; Python 3.12+",
     {
         "duration_seconds": ToolParam("How long to count, in seconds (default 3, 1 to 30)", required=False),
         "limit": ToolParam("How many raise sites to return at most (default 20, 1 to 200)", required=False),
+        "include_agent": ToolParam(
+            "Also list the raise sites of the agent's own code in hotspots (default false); agent_exceptions counts them either way",
+            required=False,
+        ),
     },
 )
 def get_exception_hotspots(
     duration_seconds: int = ToolParam("How long to count, in seconds (default 3, 1 to 30)", required=False, default=DURATION_DEFAULT),
     limit: int = ToolParam("How many raise sites to return at most (default 20, 1 to 200)", required=False, default=LIMIT_DEFAULT),
+    include_agent: bool = ToolParam(
+        "Also list the raise sites of the agent's own code in hotspots (default false); agent_exceptions counts them either way",
+        required=False, default=False,
+    ),
 ) -> dict:
     n = min(positive_int(limit, LIMIT_DEFAULT), LIMIT_MAX)
+    include_agent = bool(include_agent) and str(include_agent).lower() not in ("false", "0", "no", "none")
     if _MONITORING is None:
         return _answer(
             "unavailable",
@@ -276,7 +370,7 @@ def get_exception_hotspots(
     finally:
         _close_window(session)
 
-    result = _summarize(session, n)
+    result = _summarize(session, n, include_agent)
     window = time.monotonic() - session["started"]
     message = None
     if result["total"] == 0:
@@ -292,11 +386,21 @@ def get_exception_hotspots(
         ended_at=_iso_now(),
         total_exceptions=result["total"],
         control_flow_exceptions=result["control"],
+        agent_exceptions=result["agent_total"],
         hotspots=result["entries"][:n],
         truncated=result["truncated"],
         python={
             "monitoring_tool_id": session["tool_id"],
+            "include_agent": include_agent,
             "raise_sites": len(result["entries"]),
+            "total_exceptions_note": (
+                "total_exceptions counts every raise of the window: the host's, the agent's own "
+                "(agent_exceptions, kept out of hotspots unless include_agent) and the control-flow ones"
+            ),
+            "agent_rule": (
+                "a raise is the agent's own when its raise site is in the debug_agent package, or the code "
+                "that led to it is; decided once per raise site and caller in the window"
+            ),
             "measured": (
                 "every RAISE event of sys.monitoring in the window, handled or not, one count per raise; "
                 "a raise inside C at a Python call (next(it), d[k]) is counted at that call"
