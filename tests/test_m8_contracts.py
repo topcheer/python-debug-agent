@@ -678,7 +678,16 @@ def test_m8_health_detail_runs_the_check(clean_health):
     assert {component["status"] for component in status["components"]} == {"UP", "DOWN", "DEGRADED"}  # raw text mapped as before
 
     properties, required = _schema_params("get_health_detail")
-    assert properties == {"component_name"} and required == {"component_name"}
+    assert properties == {"component_name"} and required == set()  # a call without the name still gets the shape
+
+
+def test_m8_health_detail_default_args_nothing_registered(clean_health):
+    # The engine must not reject the call before the tool runs: the model gets every key.
+    result = registry.execute("get_health_detail", {})
+    assert not _missing_keys(result, HEALTH_DETAIL_KEYS)
+    assert result["name"] is None and result["status"] is None and result["available"] == []
+    assert result["error"] == "component_name is required"  # the engine's text; the tool explains under message
+    assert "register_health_check" in result["message"]
 
 
 # ---------- get_config_sources ----------

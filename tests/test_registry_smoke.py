@@ -135,7 +135,9 @@ def test_required_arguments_are_validated_against_the_schema():
         if isinstance(result, dict) and str(result.get("error", "")).endswith("is required"):
             seen += 1
             assert result["error"] == f"{declared[0]} is required", name
-    assert seen >= 10, "the required-argument path is barely exercised; expected more tools"
+    # 10 before M8 step 2: get_health_detail now takes a call without its name itself, so that
+    # the model gets the tool's shape (the registered names) instead of a bare rejection.
+    assert seen >= 9, "the required-argument path is barely exercised; expected more tools"
 
 
 # ---------- regressions for the body bugs the audit exposed ----------

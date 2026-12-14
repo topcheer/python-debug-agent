@@ -138,10 +138,30 @@ def get_health_status() -> dict:
 @debug_tool(
     "get_health_detail",
     "Run one registered health check by name and return its status, how long it took and what it produced",
+    # The name is what makes the answer useful, but a call without it must still get the tool's
+    # shape (the registered names and how to register): so the tool takes the call, not the
+    # engine's "parameter is required" rejection.
+    {"component_name": ToolParam("Name of the health check component to inspect", required=False)},
 )
 def get_health_detail(
-    component_name: str = ToolParam("Name of the health check component to inspect"),
+    component_name: str | None = ToolParam("Name of the health check component to inspect", required=False),
 ) -> dict:
+    if component_name is None or str(component_name).strip() == "":
+        return {
+            "name": None,
+            "status": None,
+            "latency_ms": None,
+            "details": None,
+            "available": list(_health_checks.keys()),
+            "error": "component_name is required",  # the same answer the engine's validation gives
+            "timestamp": None,
+            "message": (
+                "No component name was given: pass the name of the health check to run. Registered checks: "
+                + (", ".join(_health_checks) if _health_checks else "none")
+                + ". Register one with @register_health_check(name)."
+            ),
+        }
+
     fn = _health_checks.get(component_name)
     if fn is None:
         return {
