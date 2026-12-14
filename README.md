@@ -148,7 +148,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - **Context compression** — automatically summarizes old conversation when token limit is approached
 - **Dark-themed chat UI** with full markdown rendering (tables, code blocks, lists), built-in syntax highlighting (JSON, SQL, shell, logs), and mobile layout support (safe areas, on-screen keyboard follow, 44x44 touch targets, horizontal code scroll)
 - **Max tool rounds** (25) with forced final summary when limit is reached
-- **119 diagnostic tools** across **41 inspectors** (115 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
+- **120 diagnostic tools** across **42 inspectors** (116 read-only by default; mutating tools need `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)
 - Works with Flask, FastAPI, Starlette and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
@@ -461,6 +461,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | `get_recent_errors` | Get recent unhandled exceptions from the in-memory ring buffer (max 50) |
 | `get_error_stats` | Get error statistics: total, rate per minute, top error types |
 | `get_error_patterns` | Group similar errors by exception type and message pattern |
+| `get_exception_hotspots` | Count the exceptions raised in a window of `duration_seconds` (default 3, 1 to 30), **handled or not**, by raise site: `hotspots` (`file`, `line`, `function`, `exception`, `count`, most first, `limit` at most), `total_exceptions`, and `control_flow_exceptions` apart (`StopIteration`, `StopAsyncIteration`, `GeneratorExit`: a loop's end is not a hot spot); `available` is false before Python 3.12 or when every `sys.monitoring` tool id it may use is taken by a debugger, a coverage tool or a profiler (it never takes one over), and it says so; one window at a time, the tool id is always given back |
 
 ### Health Inspector
 | Tool | Description |

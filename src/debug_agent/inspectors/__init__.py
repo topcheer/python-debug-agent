@@ -11,6 +11,7 @@ from debug_agent.inspectors import (  # noqa: F401
     django,
     endpoint_test_inspector,
     error_tracking,
+    exception_hotspots,
     fastapi_ext,
     feature_flag_inspector,
     fd_inspector,

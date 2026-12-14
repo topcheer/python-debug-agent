@@ -2,12 +2,15 @@
 
 - ``get_tracemalloc_stats`` under the contract of ``get_alloc_profile`` (an alias: the name stays)
 - ``get_warnings`` under its contract
+- ``get_exception_hotspots``, the platform tool of this port (``sys.monitoring``, 3.12+)
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import threading
+import time
 import tracemalloc
 import types
 import warnings
@@ -16,6 +19,7 @@ from datetime import datetime
 import pytest
 
 from debug_agent import inspectors  # noqa: F401  (registers the tools)
+from debug_agent.inspectors import exception_hotspots, memory, warnings_inspector
 from debug_agent.tool_registry import registry
 
 
@@ -122,8 +126,7 @@ WARNING_FILTER_KEYS = ["action", "category", "module", "message", "lineno"]
 
 @pytest.fixture
 def clean_warnings():
-    from debug_agent.inspectors import warnings_inspector
-
+    # warnings_inspector is bound at import time: the module the registered tool reads.
     saved = list(warnings_inspector._warning_buffer)
     saved_filters = list(warnings.filters)
     warnings_inspector._warning_buffer.clear()
@@ -188,3 +191,216 @@ def test_m8_warnings_lists_newest_last_and_filters_by_category(clean_warnings, m
 
     properties, required = _schema_params("get_warnings")
     assert properties == {"limit", "category"} and required == set()
+
+
+# ---------- get_exception_hotspots (platform tool, sys.monitoring) ----------
+
+HOTSPOT_KEYS = [
+    "available", "status", "duration_seconds", "window_seconds", "started_at", "ended_at", "total_exceptions",
+    "control_flow_exceptions", "hotspots", "truncated", "message", "error",
+]
+HOTSPOT_ENTRY_KEYS = ["file", "line", "function", "exception", "count"]
+
+needs_monitoring = pytest.mark.skipif(sys.version_info < (3, 12), reason="sys.monitoring exists from Python 3.12")
+
+
+def _raise_and_catch(times: int, kind=ValueError) -> None:
+    for _ in range(times):
+        try:
+            raise kind("caught on purpose")
+        except kind:
+            pass
+
+
+import dis as _dis
+
+RAISE_LINE = next(  # the line of the `raise` statement, read from the bytecode of this interpreter
+    _instruction.positions.lineno for _instruction in _dis.get_instructions(_raise_and_catch) if _instruction.opname == "RAISE_VARARGS"
+)
+
+
+class _Raiser(threading.Thread):
+    """Raises and catches exceptions in a loop until told to stop."""
+
+    def __init__(self):
+        super().__init__(name="m8-raiser", daemon=True)
+        self.stop = threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            _raise_and_catch(500)
+
+
+def _loop_and_generator_work() -> int:
+    total = 0
+    for _ in range(5):
+        total += 1
+    generator = (x for x in range(1))
+    next(generator)
+    try:
+        next(generator)  # the end of the generator: StopIteration
+    except StopIteration:
+        pass
+    suspended = (x for x in range(10))
+    next(suspended)
+    suspended.close()  # GeneratorExit, thrown into a generator that is still running
+    return total
+
+
+@pytest.fixture
+def monitoring_free():
+    """No window is ours before the test, and no tool id is ours after it."""
+    assert exception_hotspots._active is None
+    try:
+        yield exception_hotspots
+    finally:
+        assert exception_hotspots._active is None
+        if sys.version_info >= (3, 12):
+            for tool_id in exception_hotspots.TOOL_ID_CANDIDATES:
+                assert sys.monitoring.get_tool(tool_id) != exception_hotspots.TOOL_NAME, f"tool id {tool_id} is still ours"
+
+
+def test_m8_hotspots_below_312_says_so(monitoring_free):
+    if sys.version_info >= (3, 12):
+        pytest.skip("this process has sys.monitoring; the unavailable answer is for older runtimes")
+    result = registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+    assert not _missing_keys(result, HOTSPOT_KEYS)
+    assert result["available"] is False and result["status"] == "unavailable" and "3.12" in result["message"]
+    assert result["hotspots"] is None and result["total_exceptions"] is None and result["error"] is None
+
+
+@needs_monitoring
+def test_m8_hotspots_count_caught_exceptions_by_raise_site(monitoring_free):
+    raiser = _Raiser()
+    raiser.start()
+    try:
+        result = registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+    finally:
+        raiser.stop.set()
+        raiser.join(timeout=5)
+
+    assert not _missing_keys(result, HOTSPOT_KEYS)
+    assert result["available"] is True and result["status"] == "completed" and result["error"] is None
+    assert result["duration_seconds"] == 1 and 0.9 <= result["window_seconds"] <= 3.0
+    assert datetime.fromisoformat(result["started_at"]) <= datetime.fromisoformat(result["ended_at"])
+    assert result["total_exceptions"] >= 1000 and isinstance(result["hotspots"], list)
+    assert result["message"] is None
+    ours = next(h for h in result["hotspots"] if h["function"] == "_raise_and_catch")
+    assert set(ours) == set(HOTSPOT_ENTRY_KEYS)
+    assert ours["line"] == RAISE_LINE and ours["function"] == "_raise_and_catch" and ours["exception"] == "ValueError"
+    assert ours["file"].endswith("test_m8_step3_contracts.py") and ours["count"] >= 1000
+    assert ours["count"] == sum(h["count"] for h in result["hotspots"] if h["exception"] == "ValueError")
+    assert all(not _missing_keys(h, HOTSPOT_ENTRY_KEYS) for h in result["hotspots"])
+    assert [h["count"] for h in result["hotspots"]] == sorted((h["count"] for h in result["hotspots"]), reverse=True)
+    assert result["python"]["monitoring_tool_id"] in monitoring_free.TOOL_ID_CANDIDATES
+    # Control-flow exceptions are counted apart and never listed as hot spots.
+    assert not ({h["exception"] for h in result["hotspots"]} & set(monitoring_free.CONTROL_FLOW_EXCEPTIONS))
+    assert set(result["control_flow_exceptions"]) == set(monitoring_free.CONTROL_FLOW_EXCEPTIONS)
+
+
+@needs_monitoring
+def test_m8_hotspots_keep_control_flow_exceptions_apart(monitoring_free):
+    stop = threading.Event()
+
+    def work():
+        while not stop.is_set():
+            _loop_and_generator_work()
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    try:
+        result = registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+
+    assert result["available"] is True and result["status"] == "completed"
+    assert result["total_exceptions"] >= 3
+    assert result["control_flow_exceptions"]["StopIteration"] >= 1 and result["control_flow_exceptions"]["GeneratorExit"] >= 1
+    assert not ({h["exception"] for h in result["hotspots"]} & set(monitoring_free.CONTROL_FLOW_EXCEPTIONS))
+    # every exception counted is either a control-flow one or at a listed raise site
+    listed = sum(result["control_flow_exceptions"].values()) + sum(h["count"] for h in result["hotspots"])
+    assert listed == result["total_exceptions"] or result["truncated"] is True
+    assert "never listed" in result["python"]["control_flow_note"]
+
+
+@needs_monitoring
+def test_m8_hotspots_do_not_take_a_taken_tool_id_and_give_theirs_back(monitoring_free, monkeypatch):
+    monitoring = sys.monitoring
+    # A debugger holds every id this tool may use: the tool says so and takes none.
+    taken = []
+    try:
+        for tool_id in monitoring_free.TOOL_ID_CANDIDATES:
+            monitoring.use_tool_id(tool_id, f"m8-fake-debugger-{tool_id}")
+            taken.append(tool_id)
+        result = registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+    finally:
+        for tool_id in taken:
+            monitoring.free_tool_id(tool_id)
+
+    assert not _missing_keys(result, HOTSPOT_KEYS)
+    assert result["available"] is False and result["status"] == "unavailable"
+    assert "m8-fake-debugger" in result["message"] and result["hotspots"] is None and result["error"] is None
+    assert [h["tool"] for h in result["python"]["holders"]] == sorted(f"m8-fake-debugger-{t}" for t in monitoring_free.TOOL_ID_CANDIDATES)
+    for tool_id in monitoring_free.TOOL_ID_CANDIDATES:
+        assert monitoring.get_tool(tool_id) is None  # untouched
+
+    # A failure after the window still gives the id back.
+    def _boom(session, limit):
+        raise RuntimeError("summarizing blew up")
+
+    monkeypatch.setattr(monitoring_free, "_summarize", _boom)
+    try:
+        registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+    finally:
+        monkeypatch.undo()
+    assert monitoring_free._active is None
+    for tool_id in monitoring_free.TOOL_ID_CANDIDATES:
+        assert monitoring.get_tool(tool_id) is None
+
+    # And the next window works again.
+    raiser = _Raiser()
+    raiser.start()
+    try:
+        again = registry.execute("get_exception_hotspots", {"duration_seconds": 1, "limit": 5})
+    finally:
+        raiser.stop.set()
+        raiser.join(timeout=5)
+    assert again["status"] == "completed" and len(again["hotspots"]) <= 5 and again["available"] is True
+    assert monitoring_free._active is None
+    for tool_id in monitoring_free.TOOL_ID_CANDIDATES:
+        assert monitoring.get_tool(tool_id) is None
+
+
+@needs_monitoring
+def test_m8_hotspots_one_window_at_a_time(monitoring_free):
+    answers = {}
+    raiser = _Raiser()
+    raiser.start()
+
+    def run(name):
+        answers[name] = registry.execute("get_exception_hotspots", {"duration_seconds": 1})
+
+    first = threading.Thread(target=run, args=("first",))
+    first.start()
+    deadline = time.time() + 5
+    while monitoring_free._active is None and time.time() < deadline:
+        time.sleep(0.01)
+    assert monitoring_free._active is not None  # the first window is open
+    second = threading.Thread(target=run, args=("second",))
+    second.start()
+    first.join(timeout=15)
+    second.join(timeout=15)
+    raiser.stop.set()
+    raiser.join(timeout=5)
+
+    assert answers["first"]["status"] == "completed"
+    assert answers["second"]["status"] == "already_running" and answers["second"]["available"] is True
+    assert "one window" in answers["second"]["message"].lower() or "only one" in answers["second"]["message"].lower()
+    assert answers["second"]["started_at"] == answers["first"]["started_at"]
+    assert monitoring_free._active is None
+    for tool_id in monitoring_free.TOOL_ID_CANDIDATES:
+        assert sys.monitoring.get_tool(tool_id) is None
+
+    properties, required = _schema_params("get_exception_hotspots")
+    assert properties == {"duration_seconds", "limit"} and required == set()
