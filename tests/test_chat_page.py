@@ -119,3 +119,52 @@ def test_c3_4_code_block_horizontal_scroll():
     assert re.search(r"white-space:\s*pre\b", html)
     assert "overflow-x: auto" in html
     assert "-webkit-overflow-scrolling: touch" in html
+
+
+# ---------- M7 step 2 static assertions (clauses C2.1-C2.6, C3.5) ----------
+
+
+def test_c2_1_highlight_function_present():
+    html = render("/agent")
+    assert "function highlight(" in html
+
+
+def test_c2_2_seven_token_classes_in_script_and_css():
+    html = render("/agent")
+    for cls in ("tok-k", "tok-s", "tok-n", "tok-c", "tok-t", "tok-l", "tok-f"):
+        matches = re.findall(rf"""class="{cls}"|['"]{cls}['"]|{cls}\s*\{{""", html)
+        assert len(matches) >= 2, f"{cls} missing from script or CSS"
+
+
+def test_c2_3_highlight_runs_on_finalize_with_20000_char_cap():
+    html = render("/agent")
+    assert "20000" in html
+    assert "renderMarkdown(currentAgentContent._rawText, true)" in html
+    assert "renderMarkdown(currentAgentContent._rawText)" in html
+    assert "wrapCodeBlock(block.lang, block.code, doHighlight)" in html
+
+
+def test_c2_4_copy_code_reads_raw_text_content():
+    html = render("/agent")
+    assert "navigator.clipboard.writeText(codeEl.textContent)" in html
+
+
+def test_c2_5_highlight_escapes_html_before_wrapping():
+    html = render("/agent")
+    assert "s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')" in html
+    assert "'<span class=\"' + cls + '\">' + esc(s) + '</span>'" in html
+
+
+def test_c2_6_css_rules_for_all_seven_token_classes():
+    html = render("/agent")
+    rules = re.findall(r"\.tok-[a-z]\s*\{", html)
+    assert len(rules) == 7
+
+
+def test_c3_5_tool_badge_ellipsis_and_two_row_collapse():
+    html = render("/agent")
+    assert "text-overflow: ellipsis" in html
+    assert ".tool-badge-hidden" in html
+    assert ".tool-badge-more" in html
+    assert "function updateToolBadgesCollapse(" in html
+    assert "'+' + hiddenCount" in html

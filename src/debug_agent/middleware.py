@@ -52,8 +52,8 @@ from debug_agent.config import AgentConfig
 from debug_agent.engine import (
     ChatCallback,
     DebugEngine,
-    reset_request_cancel_event,
-    set_request_cancel_event,
+    _reset_request_cancel_event,
+    _set_request_cancel_event,
 )
 from debug_agent.runtime_switch import is_enabled, set_enabled  # noqa: F401 - set_enabled re-exported
 from debug_agent.web.chat_page import render as render_chat_page
@@ -354,7 +354,7 @@ def start_engine_thread(engine: DebugEngine, message: str, session_id: str, cb: 
     """Run the engine on a worker thread, streaming into ``cb``'s queue."""
 
     def run_engine():
-        token = set_request_cancel_event(cb.cancel_event)
+        token = _set_request_cancel_event(cb.cancel_event)
         try:
             engine.chat(message, session_id, cb)
         except Exception as e:  # noqa: BLE001 - surfaced to the client as an SSE error event
@@ -362,7 +362,7 @@ def start_engine_thread(engine: DebugEngine, message: str, session_id: str, cb: 
                 _logger.error("Engine error: %s", e)
                 cb.on_error(str(e))
         finally:
-            reset_request_cancel_event(token)
+            _reset_request_cancel_event(token)
             cb.finish()
 
     threading.Thread(target=run_engine, daemon=True).start()

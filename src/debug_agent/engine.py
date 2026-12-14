@@ -42,14 +42,14 @@ _current_cancel_event: contextvars.ContextVar[threading.Event | None] = contextv
 )
 
 
-def set_request_cancel_event(
+def _set_request_cancel_event(
     cancel_event: threading.Event | None,
 ) -> contextvars.Token[threading.Event | None]:
     """Bind a per-request cancellation flag for the current execution context."""
     return _current_cancel_event.set(cancel_event)
 
 
-def reset_request_cancel_event(
+def _reset_request_cancel_event(
     token: contextvars.Token[threading.Event | None],
 ) -> None:
     """Restore the previous per-request cancellation flag binding."""

@@ -16,8 +16,23 @@ const {loadPage, fakeStream, sseFrame, contentFrame, waitFor, defaultPagePath, t
 const html = fs.readFileSync(defaultPagePath(), 'utf8');
 
 // `highlight` reference outputs recorded from the Go page, the reference implementation (clause C2.7).
-// The leader fills this list once the Go page has landed; each entry is {lang, code, expected}.
-const REFERENCE = [];
+// Recorded by the leader on 2026-12-14 from go-debug-agent commit 348f9c1; the same 13 entries are in
+// docs/design/probes/m7/highlight-vectors.json. Each entry is {lang, code, expected}.
+const REFERENCE = [
+  {lang: "json", code: "{\"name\": \"debug-agent\", \"version\": \"0.14.0\", \"count\": 42, \"ratio\": -1.5, \"ok\": true, \"off\": false, \"none\": null, \"tags\": [\"a\", 1]}", expected: "{<span class=\"tok-k\">\"name\"</span>: <span class=\"tok-s\">\"debug-agent\"</span>, <span class=\"tok-k\">\"version\"</span>: <span class=\"tok-s\">\"0.14.0\"</span>, <span class=\"tok-k\">\"count\"</span>: <span class=\"tok-n\">42</span>, <span class=\"tok-k\">\"ratio\"</span>: <span class=\"tok-n\">-1.5</span>, <span class=\"tok-k\">\"ok\"</span>: <span class=\"tok-k\">true</span>, <span class=\"tok-k\">\"off\"</span>: <span class=\"tok-k\">false</span>, <span class=\"tok-k\">\"none\"</span>: <span class=\"tok-k\">null</span>, <span class=\"tok-k\">\"tags\"</span>: [<span class=\"tok-s\">\"a\"</span>, <span class=\"tok-n\">1</span>]}"},
+  {lang: "json", code: "{\"q\": \"<img onerror=x>&'\"}", expected: "{<span class=\"tok-k\">\"q\"</span>: <span class=\"tok-s\">\"&lt;img onerror=x&gt;&amp;'\"</span>}"},
+  {lang: "json", code: "{\"\\u540d\": \"\\u5024\", \"ok\": \"\\u2713\"}", expected: "{<span class=\"tok-k\">\"\\u540d\"</span>: <span class=\"tok-s\">\"\\u5024\"</span>, <span class=\"tok-k\">\"ok\"</span>: <span class=\"tok-s\">\"\\u2713\"</span>}"},
+  {lang: "json", code: "{\"a\": 1, \"b\": [true, null", expected: "{<span class=\"tok-k\">\"a\"</span>: <span class=\"tok-n\">1</span>, <span class=\"tok-k\">\"b\"</span>: [<span class=\"tok-k\">true</span>, <span class=\"tok-k\">null</span>"},
+  {lang: "json", code: "<img onerror=x>", expected: "&lt;img onerror=x&gt;"},
+  {lang: "sql", code: "-- find slow requests\nSELECT id, path, ms FROM requests /* top N */\nWHERE ms > 1000 AND path LIKE '/api/%' AND note = 'it''s'\nORDER BY ms DESC;", expected: "<span class=\"tok-c\">-- find slow requests</span>\n<span class=\"tok-k\">SELECT</span> id, path, ms <span class=\"tok-k\">FROM</span> requests <span class=\"tok-c\">/* top N */</span>\n<span class=\"tok-k\">WHERE</span> ms &gt; <span class=\"tok-n\">1000</span> <span class=\"tok-k\">AND</span> path <span class=\"tok-k\">LIKE</span> <span class=\"tok-s\">'/api/%'</span> <span class=\"tok-k\">AND</span> note = <span class=\"tok-s\">'it''s'</span>\n<span class=\"tok-k\">ORDER</span> <span class=\"tok-k\">BY</span> ms <span class=\"tok-k\">DESC</span>;"},
+  {lang: "bash", code: "#!/bin/sh\n# list listeners\nDEBUG_PORT=9229 lsof -i :$DEBUG_PORT -n -P | grep LISTEN\nexit 0", expected: "<span class=\"tok-c\">#!/bin/sh</span>\n<span class=\"tok-c\"># list listeners</span>\nDEBUG_PORT=<span class=\"tok-n\">9229</span> lsof -i :$DEBUG_PORT -n -P | grep LISTEN\n<span class=\"tok-k\">exit</span> <span class=\"tok-n\">0</span>"},
+  {lang: "sh", code: "echo \"done\" && sleep 1 # wait", expected: "echo <span class=\"tok-s\">\"done\"</span> &amp;&amp; sleep <span class=\"tok-n\">1</span> <span class=\"tok-c\"># wait</span>"},
+  {lang: "", code: "2026-12-14T07:55:01.123Z  WARN  [pool-1] retry 3 of 5 failed\n2026-12-14T07:55:02.000Z ERROR [http-1] request failed\njava.lang.RuntimeException: boom\n\tat com.debugagent.tool.Executor.run(Executor.java:88)\n\tat com.debugagent.AgentController.chat(AgentController.java:41)", expected: "<span class=\"tok-t\">2026-12-14T07:55:01.123Z</span>  <span class=\"tok-l\">WARN</span>  [pool-1] retry 3 of 5 failed\n<span class=\"tok-t\">2026-12-14T07:55:02.000Z</span> <span class=\"tok-l\">ERROR</span> [http-1] request failed\njava.lang.RuntimeException: boom\n\t<span class=\"tok-f\">at com.debugagent.tool.Executor.run(Executor.java:88)</span>\n\t<span class=\"tok-f\">at com.debugagent.AgentController.chat(AgentController.java:41)</span>"},
+  {lang: "log", code: "line one\r\nERROR line two\r\nWARNING is not a level, WARNINGNESS neither", expected: "line one\r\n<span class=\"tok-l\">ERROR</span> line two\r\nWARNING is not a level, WARNINGNESS neither"},
+  {lang: "python", code: "def f():\n    return \"<b>&\"</b>", expected: "def f():\n    return \"&lt;b&gt;&amp;\"&lt;/b&gt;"},
+  {lang: "json", code: "", expected: ""},
+  {lang: "text", code: "Nothing to highlight here <>&\"", expected: "Nothing to highlight here &lt;&gt;&amp;\""},
+];
 
 function open(stream, options) {
   const calls = [];
@@ -145,6 +160,22 @@ test('C1.5: a normal reply arrives complete, heartbeat comment lines are ignored
   assert.equal(h.sendBtn.textContent, 'Send');
   assert.equal(dataState(h.sendBtn), 'idle');
   assert.equal(calls[0].url, '/agent/api/chat', 'B1: the request goes to the base path the browser shows');
+});
+
+test('C3.3: a visible-viewport resize scrolls the conversation back to the bottom', async () => {
+  const stream = fakeStream();
+  const {h} = open(stream);
+  const {finished} = await startSend(h, stream, 'scroll me');
+  const box = h.chatContainer;
+  box.scrollHeight = 5000;
+  box.scrollTop = 100;
+  assert.notEqual(box.scrollTop, box.scrollHeight, 'the conversation starts away from the bottom');
+
+  h.visualViewport.dispatchEvent('resize');
+
+  assert.equal(box.scrollTop, box.scrollHeight, 'C3.3: the conversation is scrolled to the bottom');
+  stream.push(contentFrame('lo') + sseFrame('done', ''));
+  await finished;
 });
 
 test('C2.4 C2.3: after the reply is finalized the code block is highlighted and copy still copies the raw code', async () => {

@@ -18,8 +18,8 @@ from debug_agent.config import AgentConfig, LLMConfig
 from debug_agent.engine import (
     CANCELLED_TOOL_RESULT,
     DebugEngine,
-    reset_request_cancel_event,
-    set_request_cancel_event,
+    _reset_request_cancel_event,
+    _set_request_cancel_event,
 )
 from debug_agent.tool_registry import ToolDefinition, registry, set_allow_mutating_tools
 from tests.conftest import RecordingCallback
@@ -454,11 +454,11 @@ def test_c1_6_c1_7_engine_checkpoints_and_library_caller_unchanged(monkeypatch):
     ev = threading.Event()
     ev.set()
     cb = RecordingCallback()
-    token = set_request_cancel_event(ev)
+    token = _set_request_cancel_event(ev)
     try:
         ret = engine.chat("hello", "pre-model-cancel", cb)
     finally:
-        reset_request_cancel_event(token)
+        _reset_request_cancel_event(token)
     assert ret is None
     assert llm_calls[0] == 0
 
@@ -492,11 +492,11 @@ def test_c1_6_c1_7_engine_checkpoints_and_library_caller_unchanged(monkeypatch):
                 handler.on_complete([], "stop", None)
 
         monkeypatch.setattr(engine.llm, "chat_stream_raw", model_once)
-        token = set_request_cancel_event(ev2)
+        token = _set_request_cancel_event(ev2)
         try:
             ret2 = engine.chat("run mutating", "mid-tool-cancel", RecordingCallback())
         finally:
-            reset_request_cancel_event(token)
+            _reset_request_cancel_event(token)
 
         assert ret2 is None
         assert ran == [0]
@@ -523,11 +523,11 @@ def test_c1_6_c1_7_engine_checkpoints_and_library_caller_unchanged(monkeypatch):
                 {"id": f"a{i}", "type": "function", "function": {"name": "m7_ro_async_cancel", "arguments": json.dumps({"idx": i})}}
                 for i in range(12)
             ]
-            token = set_request_cancel_event(ev3)
+            token = _set_request_cancel_event(ev3)
             try:
                 async_results = asyncio.run(engine.execute_tool_calls_async(calls))
             finally:
-                reset_request_cancel_event(token)
+                _reset_request_cancel_event(token)
             assert [tc["id"] for tc, _ in async_results] == [f"a{i}" for i in range(12)]
             cancelled_async = [r for _, r in async_results if r == CANCELLED_TOOL_RESULT]
             assert len(cancelled_async) >= 8
