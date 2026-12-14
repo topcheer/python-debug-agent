@@ -21,6 +21,7 @@ from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
 from debug_agent.inspectors import (
     config_inspector,
     health_inspector,
+    logging_inspector,
     pool_inspector,
     redis as redis_inspector,
     scheduler_inspector,
@@ -902,3 +903,110 @@ def test_m8_thread_summary_lists_at_most_100_threads(monkeypatch):
 
     properties, required = _schema_params("get_thread_summary")
     assert properties == set() and required == set()
+
+
+# ---------- get_recent_logs (the contract's get_log_buffer) ----------
+
+LOG_BUFFER_KEYS = ["total", "returned", "entries", "filters"]
+LOG_FILTER_KEYS = ["level", "source", "contains", "since_seconds", "limit"]
+LOG_ENTRY_KEYS = ["timestamp", "level", "source", "message", "exception"]
+
+
+@pytest.fixture
+def clean_log_buffer():
+    saved = list(logging_inspector._log_buffer)
+    logging_inspector._log_buffer.clear()
+    try:
+        yield logging_inspector
+    finally:
+        logging_inspector._log_buffer.clear()
+        logging_inspector._log_buffer.extend(saved)
+
+
+def _emit(logger_name: str, level: int, message: str, exc_info=None) -> None:
+    import logging
+
+    logging.getLogger(logger_name).log(level, message, exc_info=exc_info)
+
+
+def test_m8_recent_logs_default_args_empty_buffer(clean_log_buffer):
+    result = registry.execute("get_recent_logs", {})
+    assert not _missing_keys(result, LOG_BUFFER_KEYS)
+    assert result["total"] == 0 and result["returned"] == 0 and result["entries"] == []
+    assert not _missing_keys(result["filters"], LOG_FILTER_KEYS)
+    assert result["filters"] == {"level": None, "source": None, "contains": None, "since_seconds": None, "limit": 50}
+
+
+@pytest.fixture
+def debug_loggers():
+    """INFO and DEBUG records reach the root handler only when the logger's level allows them."""
+    import logging
+
+    names = ("m8.app", "other")
+    levels = {name: logging.getLogger(name).level for name in names}
+    for name in names:
+        logging.getLogger(name).setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        for name, level in levels.items():
+            logging.getLogger(name).setLevel(level)
+
+
+def test_m8_recent_logs_entries_and_filters(clean_log_buffer, debug_loggers):
+    import logging
+    import time
+
+    try:
+        raise ValueError("disk full")
+    except ValueError:
+        _emit("m8.app.db", logging.WARNING, "Slow query on the Needle path", exc_info=True)
+    _emit("m8.app.web", logging.INFO, "request served")
+    _emit("m8.app.web", logging.DEBUG, "hidden by the warn filter")
+    _emit("other", logging.ERROR, "request failed")
+    _emit("m8.app.db", logging.INFO, "needle seen again")
+    # Make the first entry old without sleeping: since_seconds reads `created`.
+    clean_log_buffer._log_buffer[0]["created"] = time.time() - 120
+    clean_log_buffer._log_buffer[0]["timestamp"] = "2026-12-14T00:00:00+00:00"
+
+    result = registry.execute("get_recent_logs", {})
+    assert not _missing_keys(result, LOG_BUFFER_KEYS)
+    assert result["total"] == 5 and result["returned"] == 5
+    newest = result["entries"]
+    assert [entry["message"] for entry in newest] == [
+        "needle seen again", "request failed", "hidden by the warn filter", "request served", "Slow query on the Needle path",
+    ]
+    for entry in newest:
+        assert not _missing_keys(entry, LOG_ENTRY_KEYS)
+        assert datetime.fromisoformat(entry["timestamp"]).utcoffset() is not None  # RFC 3339
+        assert entry["exception"] is None or isinstance(entry["exception"], str)
+        assert entry["logger"] == entry["source"] and isinstance(entry["module"], str) and isinstance(entry["line"], int)  # keys from before
+        assert isinstance(entry["created"], float)  # the epoch time the entry had as `timestamp` before M8
+    slow = newest[-1]
+    assert slow["level"] == "WARNING" and slow["source"] == "m8.app.db"
+    assert "ValueError: disk full" in slow["exception"]
+    assert newest[1]["level"] == "ERROR" and newest[1]["source"] == "other"
+
+    warn_and_up = registry.execute("get_recent_logs", {"level": "warn"})
+    assert [entry["level"] for entry in warn_and_up["entries"]] == ["ERROR", "WARNING"]
+    assert warn_and_up["filters"]["level"] == "warn" and warn_and_up["filters"]["limit"] == 50
+    assert warn_and_up["total"] == 5  # total counts the buffer, not the filtered view
+
+    app = registry.execute("get_recent_logs", {"source": "m8.app"})  # the logger and its children
+    assert {entry["source"] for entry in app["entries"]} == {"m8.app.db", "m8.app.web"} and app["returned"] == 4
+
+    needle = registry.execute("get_recent_logs", {"contains": "NEEDLE"})  # case-insensitive
+    assert [entry["message"] for entry in needle["entries"]] == ["needle seen again", "Slow query on the Needle path"]
+
+    recent = registry.execute("get_recent_logs", {"since_seconds": 60})
+    assert recent["returned"] == 4 and all(entry["message"] != "Slow query on the Needle path" for entry in recent["entries"])
+
+    limited = registry.execute("get_recent_logs", {"limit": 2})
+    assert limited["returned"] == 2 and limited["filters"]["limit"] == 2
+    assert [e["message"] for e in limited["entries"]] == ["needle seen again", "request failed"]
+    assert registry.execute("get_recent_logs", {"limit": 0})["filters"]["limit"] == 50
+    assert registry.execute("get_recent_logs", {"limit": 5000})["filters"]["limit"] == 200
+    assert registry.execute("get_recent_logs", {"level": "nonsense"})["filters"]["level"] is None  # not a level: not applied
+
+    properties, required = _schema_params("get_recent_logs")
+    assert properties == {"limit", "level", "source", "contains", "since_seconds"} and required == set()

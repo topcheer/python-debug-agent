@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import logging
+import time
+import traceback
 from collections import deque
+from datetime import datetime, timezone
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
 
+LOG_BUFFER_CAPACITY = 1000  # entries kept in the ring buffer (M8: was 100)
+
 
 # ─── In-memory ring buffer ───────────────────────────────────────────────────
 
-_log_buffer: deque = deque(maxlen=100)
+_log_buffer: deque = deque(maxlen=LOG_BUFFER_CAPACITY)
+
+
+def _exception_text(record: logging.LogRecord) -> str | None:
+    """The exception a record carries, as text; None when it carries none."""
+    if not record.exc_info:
+        return None
+    try:
+        return "".join(traceback.format_exception(*record.exc_info)).rstrip("\n")
+    except Exception:
+        return None
 
 
 class _BufferHandler(logging.Handler):
@@ -20,10 +35,15 @@ class _BufferHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         _log_buffer.append(
             {
-                "timestamp": record.created,
+                # `created` is the epoch time of the record; `timestamp` the same moment as RFC 3339.
+                "created": record.created,
+                "timestamp": datetime.fromtimestamp(record.created, tz=timezone.utc).isoformat(),
                 "level": record.levelname,
+                "levelno": record.levelno,
                 "logger": record.name,
+                "source": record.name,
                 "message": record.getMessage(),
+                "exception": _exception_text(record),
                 "module": record.module,
                 "line": record.lineno,
             }
@@ -112,21 +132,74 @@ def get_logging_tree() -> dict:
     }
 
 
+_LOG_LEVEL_FILTERS = {"debug": 10, "info": 20, "warn": 30, "error": 40, "fatal": 50}  # the lowest level to return
+LOG_LIMIT_DEFAULT = 50
+LOG_LIMIT_MAX = 200
+
+
 @debug_tool(
     "get_recent_logs",
-    "Return recent log records from the built-in ring buffer (timestamp, level, logger, message, module, line)",
+    "Recent log records of the process, newest first, filtered by level, logger, text and age",
+    {
+        "limit": ToolParam("Entries to return (default 50, 1 to 200)", required=False),
+        "level": ToolParam("The lowest level to return: debug, info, warn, error, fatal", required=False),
+        "source": ToolParam("Only this logger (its name) and its children", required=False),
+        "contains": ToolParam("Only entries whose message holds this text (case-insensitive)", required=False),
+        "since_seconds": ToolParam("Only entries newer than this many seconds", required=False),
+    },
 )
 def get_recent_logs(
-    limit: int = ToolParam("Max number of recent log entries to return (default 50)", required=False, default=50),
+    limit: int = ToolParam("Entries to return (default 50, 1 to 200)", required=False, default=LOG_LIMIT_DEFAULT),
+    level: str | None = None,
+    source: str | None = None,
+    contains: str | None = None,
+    since_seconds: int | None = None,
 ) -> dict:
     entries = list(_log_buffer)
     total = len(entries)
-    n = positive_int(limit, 0)
-    if n:
-        entries = entries[-n:]
-    # Most recent first
-    entries = list(reversed(entries))
-    return {"total": total, "returned": len(entries), "entries": entries}
+
+    level_name = str(level).lower().strip() if level else None
+    if level_name not in _LOG_LEVEL_FILTERS:
+        level_name = None
+    level_no = _LOG_LEVEL_FILTERS[level_name] if level_name else None
+    source_name = str(source) if source else None
+    needle = str(contains).lower() if contains else None
+    try:
+        age = float(since_seconds) if since_seconds else None
+        if age is not None and age <= 0:
+            age = None
+    except (TypeError, ValueError):
+        age = None
+    cutoff = time.time() - age if age is not None else None
+    n = min(LOG_LIMIT_MAX, positive_int(limit, LOG_LIMIT_DEFAULT))
+
+    def _keep(entry: dict) -> bool:
+        if level_no is not None and entry.get("levelno", logging.CRITICAL + 10) < level_no:
+            return False
+        if source_name is not None:
+            name = entry.get("source") or ""
+            if name != source_name and not name.startswith(source_name + "."):
+                return False
+        if needle is not None and needle not in str(entry.get("message", "")).lower():
+            return False
+        if cutoff is not None and float(entry.get("created", 0.0)) < cutoff:
+            return False
+        return True
+
+    selected = [entry for entry in reversed(entries) if _keep(entry)][:n]
+    selected = [{k: v for k, v in entry.items() if k != "levelno"} for entry in selected]
+    return {
+        "total": total,
+        "returned": len(selected),
+        "entries": selected,
+        "filters": {
+            "level": level_name,
+            "source": source_name,
+            "contains": contains if needle is not None else None,
+            "since_seconds": since_seconds if cutoff is not None else None,
+            "limit": n,
+        },
+    }
 
 
 @debug_tool(
