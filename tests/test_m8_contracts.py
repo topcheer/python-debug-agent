@@ -948,7 +948,7 @@ def test_m8_recent_logs_default_args_empty_buffer(clean_log_buffer):
     assert not _missing_keys(result, LOG_BUFFER_KEYS)
     assert result["total"] == 0 and result["returned"] == 0 and result["entries"] == []
     assert not _missing_keys(result["filters"], LOG_FILTER_KEYS)
-    assert result["filters"] == {"level": None, "source": None, "contains": None, "since_seconds": None, "limit": 50}
+    assert result["filters"] == {"level": None, "source": None, "contains": None, "since_seconds": None, "limit": 20}
 
 
 @pytest.fixture
@@ -1003,7 +1003,7 @@ def test_m8_recent_logs_entries_and_filters(clean_log_buffer, debug_loggers):
 
     warn_and_up = registry.execute("get_recent_logs", {"level": "warn"})
     assert [entry["level"] for entry in warn_and_up["entries"]] == ["ERROR", "WARNING"]
-    assert warn_and_up["filters"]["level"] == "warn" and warn_and_up["filters"]["limit"] == 50
+    assert warn_and_up["filters"]["level"] == "warn" and warn_and_up["filters"]["limit"] == 20
     assert warn_and_up["total"] == 5  # total counts the buffer, not the filtered view
 
     app = registry.execute("get_recent_logs", {"source": "m8.app"})  # the logger and its children
@@ -1018,7 +1018,7 @@ def test_m8_recent_logs_entries_and_filters(clean_log_buffer, debug_loggers):
     limited = registry.execute("get_recent_logs", {"limit": 2})
     assert limited["returned"] == 2 and limited["filters"]["limit"] == 2
     assert [e["message"] for e in limited["entries"]] == ["needle seen again", "request failed"]
-    assert registry.execute("get_recent_logs", {"limit": 0})["filters"]["limit"] == 50
+    assert registry.execute("get_recent_logs", {"limit": 0})["filters"]["limit"] == 20
     assert registry.execute("get_recent_logs", {"limit": 5000})["filters"]["limit"] == 200
     assert registry.execute("get_recent_logs", {"level": "nonsense"})["filters"]["level"] is None  # not a level: not applied
 
@@ -1305,6 +1305,19 @@ def test_m8_cpu_profile_finishes_on_its_own(idle_profiler):
     finally:
         busy.stop.set()
         busy.join(timeout=5)
+
+
+def test_m8_recent_logs_default_returns_20_entries(clean_log_buffer, debug_loggers):
+    # The contract's default is 20 (not 50): 20 entries keep a typical answer inside the M6 budget.
+    for i in range(30):
+        _emit("m8.app", 20, f"entry {i}")
+    result = registry.execute("get_recent_logs", {})
+    assert result["total"] == 30 and result["returned"] == 20 and result["filters"]["limit"] == 20
+    assert [entry["message"] for entry in result["entries"]] == [f"entry {i}" for i in range(29, 9, -1)]  # newest first
+    assert len(registry.execute("get_recent_logs", {"limit": 30})["entries"]) == 30
+    properties, required = _schema_params("get_recent_logs")
+    assert properties == {"limit", "level", "source", "contains", "since_seconds"} and required == set()
+    assert "(default 20, 1 to 200)" in registry.get("get_recent_logs").schema()["function"]["parameters"]["properties"]["limit"]["description"]
 
 
 def test_m8_cpu_tools_without_a_profile(idle_profiler):

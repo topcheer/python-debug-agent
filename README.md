@@ -300,7 +300,7 @@ def _end_tracking(response):
 | Tool | Description |
 |------|-------------|
 | `get_logging_tree` | Python logging module logger hierarchy and levels |
-| `get_recent_logs` | The most recent log records of the process (ring buffer of 1000), newest first, filtered by `level` (lowest level returned), `source` (a logger and its children), `contains` (text in the message) and `since_seconds`; each entry has an RFC 3339 `timestamp`, `level`, `source`, `message` and `exception` (when the record carries one), and `filters` echoes what was applied |
+| `get_recent_logs` | The most recent log records of the process (ring buffer of 1000), newest first, filtered by `level` (lowest level returned), `source` (a logger and its children), `contains` (text in the message) and `since_seconds`, `limit` (default 20, 1 to 200: 20 entries keep a typical answer inside the result budget); each entry has an RFC 3339 `timestamp`, `level`, `source`, `message` and `exception` (when the record carries one), and `filters` echoes what was applied |
 | `get_logging_config` | Current logging configuration (handlers, formatters, levels) |
 | `set_log_level` | Dynamically set the log level for a named logger *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 

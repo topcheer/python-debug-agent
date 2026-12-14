@@ -211,7 +211,7 @@ def test_optional_toolparam_defaults_reach_the_body():
         assert len(registry.execute("get_recent_requests", {})["requests"]) == 50  # default limit
         assert len(registry.execute("get_recent_requests", {"limit": "5"})["requests"]) == 5
         assert len(registry.execute("get_recent_requests", {"limit": None})["requests"]) == 60
-        assert len(registry.execute("get_recent_logs", {})["entries"]) <= 50
+        assert len(registry.execute("get_recent_logs", {})["entries"]) <= 20  # default limit (M8 contract)
     finally:
         buffer.clear()
         buffer.extend(saved)

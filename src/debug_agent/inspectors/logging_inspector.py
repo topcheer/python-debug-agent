@@ -133,7 +133,7 @@ def get_logging_tree() -> dict:
 
 
 _LOG_LEVEL_FILTERS = {"debug": 10, "info": 20, "warn": 30, "error": 40, "fatal": 50}  # the lowest level to return
-LOG_LIMIT_DEFAULT = 50
+LOG_LIMIT_DEFAULT = 20  # 20 entries keep a typical answer inside the default M6 budget (12,000 characters)
 LOG_LIMIT_MAX = 200
 
 
@@ -141,7 +141,7 @@ LOG_LIMIT_MAX = 200
     "get_recent_logs",
     "Recent log records of the process, newest first, filtered by level, logger, text and age",
     {
-        "limit": ToolParam("Entries to return (default 50, 1 to 200)", required=False),
+        "limit": ToolParam("Entries to return (default 20, 1 to 200)", required=False),
         "level": ToolParam("The lowest level to return: debug, info, warn, error, fatal", required=False),
         "source": ToolParam("Only this logger (its name) and its children", required=False),
         "contains": ToolParam("Only entries whose message holds this text (case-insensitive)", required=False),
@@ -149,7 +149,7 @@ LOG_LIMIT_MAX = 200
     },
 )
 def get_recent_logs(
-    limit: int = ToolParam("Entries to return (default 50, 1 to 200)", required=False, default=LOG_LIMIT_DEFAULT),
+    limit: int = ToolParam("Entries to return (default 20, 1 to 200)", required=False, default=LOG_LIMIT_DEFAULT),
     level: str | None = None,
     source: str | None = None,
     contains: str | None = None,
