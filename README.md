@@ -20,7 +20,9 @@ An AI-powered runtime debugging agent that embeds directly into your Python web 
 | 3.13           | Supported |
 | 3.14           | Tested |
 
-> Uses `from __future__ import annotations` so `X | Y` union types work on Python 3.9+. Optional dependencies (Flask, SQLAlchemy, Redis, Celery) are not required at install time.
+> Uses `from __future__ import annotations` for `X | Y` union types in annotations. Optional dependencies (Flask, SQLAlchemy, Redis, Celery) are not required at install time.
+>
+> **Known limitation (Python 3.9)**: the package installs on 3.9, but the agent cannot be mounted there: registering the tools evaluates `X | None` annotations at runtime, which 3.9 cannot parse (`TypeError`). The same is true of 0.15.0. Python 3.10 to 3.13 are the versions this is verified on.
 
 ## Add it with an AI coding agent
 
