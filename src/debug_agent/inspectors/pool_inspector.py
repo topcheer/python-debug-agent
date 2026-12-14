@@ -10,6 +10,7 @@ Also auto-detects SQLAlchemy engine pools via ``engine.pool``.
 
 from __future__ import annotations
 
+import math
 import time
 import warnings
 from typing import Any
@@ -22,7 +23,9 @@ from debug_agent.tool_registry import debug_tool, ToolParam
 _registered_pools: dict[str, Any] = {}
 
 # Per-pool metadata for wait-time and checkout tracking.
-#   pool id() -> { checkouts: [(conn_id, thread, ts), ...], wait_times: [ms, ...] }
+#   pool id() -> { instrumented: bool, checkouts: [(conn_id, thread, ts), ...], wait_times: [ms, ...] }
+# ``instrumented`` turns true with the first recorded checkout or wait: only then does the
+# tool know how long connections are held.
 _pool_meta: dict[int, dict[str, Any]] = {}
 
 
@@ -32,6 +35,7 @@ def register_pool(name: str, pool: Any) -> None:
     key = id(pool)
     if key not in _pool_meta:
         _pool_meta[key] = {
+            "instrumented": False,
             "checkouts": [],  # list of {conn_id, thread, ts}
             "wait_times": [],  # list of floats (ms)
         }
@@ -43,6 +47,7 @@ def record_pool_checkout(pool: Any, conn_id: Any = None) -> None:
     if meta is None:
         return
     import threading
+    meta["instrumented"] = True
     meta["checkouts"].append({
         "conn_id": str(conn_id) if conn_id is not None else None,
         "thread": threading.current_thread().name,
@@ -58,6 +63,7 @@ def record_pool_wait(pool: Any, wait_ms: float) -> None:
     meta = _pool_meta.get(id(pool))
     if meta is None:
         return
+    meta["instrumented"] = True
     meta["wait_times"].append(wait_ms)
     if len(meta["wait_times"]) > 500:
         meta["wait_times"] = meta["wait_times"][-500:]
@@ -196,24 +202,150 @@ def get_pool_details(
 
 @debug_tool(
     "detect_pool_leaks",
-    "Heuristic leak detection: connections checked out for more than 30 seconds",
+    "Heuristic leak check of each registered pool: connections held longer than threshold_seconds, a pool at capacity with nothing idle, a growing wait queue",
+    {
+        "pool_name": ToolParam("Only this pool. Omitted: every registered pool.", required=False),
+        "threshold_seconds": ToolParam(
+            "How long a connection may be checked out before it counts as long held (default 30)", required=False
+        ),
+    },
 )
 def detect_pool_leaks(
-    threshold_seconds: float = 0.0,
+    pool_name: str | None = None,
+    threshold_seconds: float = ToolParam(
+        "How long a connection may be checked out before it counts as long held (default 30)",
+        required=False,
+        default=30,
+    ),
 ) -> dict:
-    threshold = threshold_seconds if threshold_seconds and threshold_seconds > 0 else 30.0
+    threshold = float(threshold_seconds) if threshold_seconds and threshold_seconds > 0 else 30.0
     now = time.time()
-    leaks: list[dict[str, Any]] = []
 
-    for name, pool in _registered_pools.items():
-        meta = _pool_meta.get(id(pool), {})
-        checkouts = meta.get("checkouts", [])
+    pools = _all_pools()
+    if pool_name:
+        pools = [(name, pool) for name, pool in pools if name == pool_name]
+        if not pools:
+            return {
+                "error": f"No pool registered with name '{pool_name}'",
+                "leak_detected": False,
+                "threshold_seconds": threshold,
+                "pools": [],
+                "pools_inspected": 0,
+                "leaks_suspected": 0,
+                "message": (
+                    f"No pool is registered under the name '{pool_name}'. "
+                    "Register it with register_pool(name, pool) from debug_agent.inspectors.pool_inspector."
+                ),
+            }
 
-        # Also inspect SQLAlchemy internals for checked-out connections
-        stats = _pool_stats(pool)
-        checked_out = stats.get("checked_out", 0)
+    checked = [_leak_report(name, pool, threshold, now) for name, pool in pools]
+    leaks = [report for report in checked if report["leak_detected"]]
 
-        long_held = []
+    return {
+        "threshold_seconds": threshold,
+        "pools_inspected": len(checked),
+        "leaks_suspected": len(leaks),
+        "leak_detected": bool(leaks),
+        "pools": checked,
+        "message": None if checked else (
+            "No connection pools found. Register one with register_pool(name, pool) "
+            "(debug_agent.inspectors.pool_inspector), or load the application's SQLAlchemy engines."
+        ),
+    }
+
+
+@debug_tool(
+    "get_pool_wait_stats",
+    "Get connection-acquire wait-time statistics for registered pools: samples, average, p95, maximum, requests waiting",
+    {
+        "pool_name": ToolParam("Only this pool. Omitted: every registered pool.", required=False),
+        "name": ToolParam("Same as pool_name (the parameter's earlier name).", required=False),
+    },
+)
+def get_pool_wait_stats(
+    pool_name: str | None = None,
+    name: str | None = None,
+) -> dict:
+    wanted = pool_name or name
+    pools_to_check: list[tuple[str, Any]] = []
+
+    if wanted:
+        pool = dict(_all_pools()).get(wanted)
+        if pool is None:
+            return {
+                "error": f"No pool registered with name '{wanted}'",
+                "pool_count": 0,
+                "pools": [],
+                "message": (
+                    f"No pool is registered under the name '{wanted}'. "
+                    "Register it with register_pool(name, pool) from debug_agent.inspectors.pool_inspector."
+                ),
+            }
+        pools_to_check.append((wanted, pool))
+    else:
+        pools_to_check = _all_pools()
+
+    if not pools_to_check:
+        return {
+            "pool_count": 0,
+            "pools": [],
+            "message": "No pools registered. Use register_pool(name, pool) from debug_agent.inspectors.pool_inspector.",
+        }
+
+    results = [_wait_report(pool_name_, pool) for pool_name_, pool in pools_to_check]
+    return {"pool_count": len(results), "pools": results, "message": None}
+
+
+# ─── Contract helpers (M8: detect_pool_leaks and get_pool_wait_stats) ──────────
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    """Nearest-rank percentile of *values*; NaN when there is nothing to rank."""
+    if not values:
+        return math.nan
+    ordered = sorted(values)
+    rank = max(1, math.ceil(fraction * len(ordered)))
+    return ordered[rank - 1]
+
+
+def _common_stats(pool: Any) -> dict[str, Any] | None:
+    """`total`, `idle`, `active`, `waiting`, `max` of a pool; null for a pool that reports none."""
+    def _call(fn_name: str) -> Any:
+        fn = getattr(pool, fn_name, None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        return None
+
+    active = _call("checkedout")
+    idle = _call("checkedin")
+    if idle is None and isinstance(getattr(pool, "_pool", None), (list, dict)):
+        idle = len(pool._pool)
+    total = _call("size")
+    if total is None and idle is not None and active is not None:
+        total = idle + active
+    queue_max = getattr(getattr(pool, "_pool", None), "maxsize", None)  # SQLAlchemy: the size of the idle queue
+    max_overflow = getattr(pool, "_max_overflow", 0)
+    maximum = (queue_max + max_overflow) if isinstance(queue_max, int) and isinstance(max_overflow, int) else None
+    if idle is None and active is None and total is None and maximum is None:
+        return None
+    return {"total": total, "idle": idle, "active": active, "waiting": _call("waiting"), "max": maximum}
+
+
+def _leak_report(name: str, pool: Any, threshold: float, now: float) -> dict[str, Any]:
+    """One pool under the contract of ``detect_pool_leaks`` (M8)."""
+    meta = _pool_meta.get(id(pool), {})
+    checkouts: list[dict[str, Any]] | None = meta.get("checkouts") if meta.get("instrumented") else None
+    stats = _common_stats(pool)
+    active = stats["active"] if stats else None
+    idle = stats["idle"] if stats else None
+    total = stats["total"] if stats else None
+    maximum = stats["max"] if stats else None
+
+    long_held: list[dict[str, Any]] = []
+    if checkouts is not None:
         for co in checkouts:
             held = now - co["ts"]
             if held > threshold:
@@ -223,90 +355,100 @@ def detect_pool_leaks(
                     "held_seconds": round(held, 1),
                 })
 
-        if long_held or checked_out > 0:
-            leaks.append({
-                "name": name,
-                "type": stats.get("type"),
-                "checked_out": checked_out,
-                "long_held_connections": long_held,
-                "long_held_count": len(long_held),
-                "leak_suspected": len(long_held) > 0,
-            })
-
-    # Also check auto-detected pools with high checked_out counts
-    for name, pool in _detect_sqlalchemy_pools():
-        if name in [l["name"] for l in leaks]:
-            continue
-        stats = _pool_stats(pool)
-        checked_out = stats.get("checked_out", 0)
-        if checked_out > 0:
-            leaks.append({
-                "name": name,
-                "type": stats.get("type"),
-                "checked_out": checked_out,
-                "long_held_connections": [],
-                "long_held_count": 0,
-                "leak_suspected": False,
-                "note": "High checked-out count; enable instrumentation for time-based leak detection.",
-            })
-
-    suspected = sum(1 for l in leaks if l.get("leak_suspected"))
-
-    return {
-        "threshold_seconds": threshold,
-        "pools_inspected": len(leaks),
-        "leaks_suspected": suspected,
-        "pools": leaks,
-    }
-
-
-@debug_tool(
-    "get_pool_wait_stats",
-    "Get connection-acquire wait-time statistics for registered pools",
-)
-def get_pool_wait_stats(
-    name: str | None = None,
-) -> dict:
-    pools_to_check: list[tuple[str, Any]] = []
-
-    if name:
-        pool = _registered_pools.get(name)
-        if pool is None:
-            return {"error": f"No pool registered with name '{name}'"}
-        pools_to_check.append((name, pool))
-    else:
-        pools_to_check = list(_registered_pools.items())
-
-    if not pools_to_check:
-        return {
-            "pool_count": 0,
-            "message": "No pools registered. Use register_pool(name, pool).",
-        }
-
-    results = []
-    for pool_name, pool in pools_to_check:
-        meta = _pool_meta.get(id(pool), {})
-        wait_times = meta.get("wait_times", [])
-
-        if not wait_times:
-            results.append({
-                "name": pool_name,
-                "sample_count": 0,
-                "message": (
-                    "No wait times recorded. Call record_pool_wait(pool, ms) "
-                    "from instrumented acquire paths."
-                ),
-            })
-            continue
-
-        avg = sum(wait_times) / len(wait_times)
-        results.append({
-            "name": pool_name,
-            "sample_count": len(wait_times),
-            "avg_wait_ms": round(avg, 2),
-            "min_wait_ms": round(min(wait_times), 2),
-            "max_wait_ms": round(max(wait_times), 2),
-            "last_wait_ms": round(wait_times[-1], 2),
+    issues: list[dict[str, str]] = []
+    if long_held:
+        worst = max(c["held_seconds"] for c in long_held)
+        issues.append({
+            "type": "long_held_connection",
+            "severity": "high",
+            "message": f"{len(long_held)} connection(s) checked out for more than {threshold:g} seconds, the longest for {worst:g}.",
         })
+    elif checkouts is None:
+        issues.append({
+            "type": "no_checkout_times",
+            "severity": "low",
+            "message": (
+                "This pool reports no checkout times. Call record_pool_checkout(pool, conn_id) from the "
+                "checkout path to learn how long connections are held."
+            ),
+        })
+    if active and not long_held:
+        issues.append({
+            "type": "connections_checked_out",
+            "severity": "low",
+            "message": f"{active} connection(s) are checked out right now; nothing says they are leaking.",
+        })
+    if total is not None and maximum and idle == 0 and total >= maximum:
+        issues.append({
+            "type": "at_capacity",
+            "severity": "elevated",
+            "message": f"The pool is at capacity ({total} of {maximum}) with no idle connection.",
+        })
+    wait_times: list[float] = meta.get("wait_times", [])
+    if len(wait_times) >= 10:
+        recent, earlier = wait_times[-5:], wait_times[:-5]
+        if earlier and sum(recent) / len(recent) > 2 * (sum(earlier) / len(earlier)) and sum(recent) / len(recent) > 5:
+            issues.append({
+                "type": "growing_wait_queue",
+                "severity": "elevated",
+                "message": "The last waits are more than twice the earlier average: requests queue up for a connection.",
+            })
 
-    return {"pool_count": len(results), "pools": results}
+    severities = {issue["severity"] for issue in issues}
+    if "high" in severities:
+        risk = "high"
+    elif "elevated" in severities:
+        risk = "elevated"
+    elif severities:
+        risk = "low"
+    else:
+        risk = "none"
+
+    report: dict[str, Any] = {
+        "name": name,
+        "leak_detected": risk in ("high", "elevated"),
+        "risk_level": risk,
+        "issues": issues,
+        "long_held_connections": long_held if checkouts is not None else None,
+        "stats": stats,
+        # Keys this tool returned before M8 stay as they were.
+        "type": type(pool).__name__,
+        "checked_out": active if active is not None else 0,
+        "long_held_count": len(long_held),
+        "leak_suspected": bool(long_held),
+    }
+    if checkouts is None and active:
+        report["note"] = "High checked-out count; enable instrumentation (record_pool_checkout) for time-based leak detection."
+    return report
+
+
+def _wait_report(name: str, pool: Any) -> dict[str, Any]:
+    """One pool under the contract of ``get_pool_wait_stats`` (M8)."""
+    wait_times: list[float] = _pool_meta.get(id(pool), {}).get("wait_times", [])
+    measured = bool(wait_times)
+    waiting = None
+    waiting_fn = getattr(pool, "waiting", None)
+    if callable(waiting_fn):
+        try:
+            waiting = waiting_fn()
+        except Exception:
+            waiting = None
+
+    report: dict[str, Any] = {
+        "name": name,
+        "sample_count": len(wait_times),
+        "wait_count": None,  # the driver counts no waits: these are instrumented samples
+        "avg_wait_ms": round(sum(wait_times) / len(wait_times), 2) if measured else None,
+        "min_wait_ms": round(min(wait_times), 2) if measured else None,
+        "max_wait_ms": round(max(wait_times), 2) if measured else None,
+        "p95_wait_ms": round(_percentile(wait_times, 0.95), 2) if len(wait_times) >= 20 else None,
+        "timeout_count": None,  # the driver reports no acquire timeouts
+        "threads_waiting": waiting,
+        "estimated": False,  # every figure comes from a measured sample
+        "message": None,
+    }
+    if measured:
+        report["last_wait_ms"] = round(wait_times[-1], 2)  # the key the tool had before M8
+    else:
+        report["message"] = "No wait times recorded. Call record_pool_wait(pool, ms) from instrumented acquire paths."
+    return report

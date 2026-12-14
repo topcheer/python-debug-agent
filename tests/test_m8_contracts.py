@@ -1,0 +1,259 @@
+"""M8 step 2: the tool contracts of ``docs/design/m8-rules.md`` ("Contracts") for python-debug-agent.
+
+``contracts.json`` lives outside the repository (the workspace root is not a git repository
+and CI cannot see it), so each test names the common keys of its contract here. Every
+contracted tool is run through the registry with its default arguments and nothing
+registered in the process: each common key must be present then (an empty list, null, or a
+message that says why there is nothing to report and how to register something). That is
+what the leader's key dump (rule K9) checks.
+"""
+
+from __future__ import annotations
+
+import math
+import types
+
+import pytest
+
+from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
+from debug_agent.inspectors import pool_inspector
+from debug_agent.tool_registry import registry
+
+
+def _missing_keys(result: dict, common: list[str]) -> list[str]:
+    return [key for key in common if key not in result]
+
+
+def _schema_params(tool_name: str) -> tuple[set[str], set[str]]:
+    """The parameter names the model sees, and which of them are required (rule K8)."""
+    schema = registry.get(tool_name).schema()["function"]["parameters"]
+    return set(schema.get("properties", {})), set(schema.get("required", []))
+
+
+class _FakeQueuePool:
+    """The surface of a SQLAlchemy QueuePool that the pool inspector reads."""
+
+    def __init__(self, size=5, checkedin=4, checkedout=1, overflow=0, max_overflow=10, waiting=None):
+        self._size, self._checkedin, self._checkedout, self._overflow = size, checkedin, checkedout, overflow
+        self._max_overflow, self._timeout, self._waiting = max_overflow, 30, waiting
+        self._pool = types.SimpleNamespace(maxsize=size)  # the idle queue of a QueuePool
+
+    def size(self):
+        return self._size
+
+    def checkedin(self):
+        return self._checkedin
+
+    def checkedout(self):
+        return self._checkedout
+
+    def overflow(self):
+        return self._overflow
+
+    def waiting(self):
+        if self._waiting is None:
+            raise NotImplementedError  # what a QueuePool of SQLAlchemy 1.x does
+        return self._waiting
+
+
+@pytest.fixture
+def clean_pools():
+    """No pool registered before, none left after."""
+    saved_pools, saved_meta = dict(pool_inspector._registered_pools), dict(pool_inspector._pool_meta)
+    pool_inspector._registered_pools.clear()
+    pool_inspector._pool_meta.clear()
+    try:
+        yield
+    finally:
+        pool_inspector._registered_pools.clear()
+        pool_inspector._registered_pools.update(saved_pools)
+        pool_inspector._pool_meta.clear()
+        pool_inspector._pool_meta.update(saved_meta)
+
+
+# ---------- detect_pool_leaks ----------
+
+DETECT_POOL_LEAKS_KEYS = ["leak_detected", "threshold_seconds", "pools", "message"]
+DETECT_POOL_LEAK_POOL_KEYS = ["name", "leak_detected", "risk_level", "issues", "long_held_connections", "stats"]
+DETECT_POOL_LEAK_ISSUE_KEYS = ["type", "severity", "message"]
+DETECT_POOL_LEAK_STAT_KEYS = ["total", "idle", "active", "waiting", "max"]
+
+
+def test_m8_detect_pool_leaks_default_args_nothing_registered(clean_pools):
+    result = registry.execute("detect_pool_leaks", {})
+    assert not _missing_keys(result, DETECT_POOL_LEAKS_KEYS)
+    assert result["leak_detected"] is False
+    assert result["threshold_seconds"] == 30
+    assert result["pools"] == []
+    assert "register_pool" in result["message"]
+    # Keys the tool returned before M8 stay.
+    assert result["pools_inspected"] == 0
+    assert result["leaks_suspected"] == 0
+
+
+def test_m8_detect_pool_leaks_reports_every_pool_with_its_keys(clean_pools):
+    import time
+
+    leaky, healthy = _FakeQueuePool(size=4, checkedin=1, checkedout=3), _FakeQueuePool(waiting=2)
+    pool_inspector.register_pool("leaky", leaky)
+    pool_inspector.register_pool("healthy", healthy)
+    pool_inspector.record_pool_checkout(healthy, conn_id="h-1")  # instrumented, held for a moment only
+    pool_inspector.record_pool_checkout(leaky, conn_id="c-1")
+    pool_inspector._pool_meta[id(leaky)]["checkouts"][0]["ts"] = time.time() - 95
+    pool_inspector.record_pool_checkout(leaky, conn_id="c-2")  # held for a moment only
+
+    result = registry.execute("detect_pool_leaks", {})
+    assert result["leak_detected"] is True
+    assert result["pools_inspected"] == 2
+    assert result["leaks_suspected"] == 1
+    by_name = {pool["name"]: pool for pool in result["pools"]}
+    assert sorted(by_name) == ["healthy", "leaky"]
+
+    leak = by_name["leaky"]
+    assert not _missing_keys(leak, DETECT_POOL_LEAK_POOL_KEYS)
+    assert leak["leak_detected"] is True
+    assert leak["risk_level"] == "high"
+    assert leak["leak_suspected"] is True  # the key the tool had before M8
+    assert leak["type"] == "_FakeQueuePool" and leak["checked_out"] == 3 and leak["long_held_count"] == 1
+    held = leak["long_held_connections"]
+    assert [(c["conn_id"], c["held_seconds"] > 90, c["thread"]) for c in held] == [("c-1", True, "MainThread")]
+    assert leak["issues"] and all(not _missing_keys(issue, DETECT_POOL_LEAK_ISSUE_KEYS) for issue in leak["issues"])
+    assert {issue["type"] for issue in leak["issues"]} >= {"long_held_connection"}
+    assert not _missing_keys(leak["stats"], DETECT_POOL_LEAK_STAT_KEYS)
+    assert leak["stats"] == {"total": 4, "idle": 1, "active": 3, "waiting": None, "max": 14}
+
+    ok = by_name["healthy"]
+    assert ok["leak_detected"] is False
+    assert ok["risk_level"] == "low"  # one connection out, nothing known about how long
+    assert ok["long_held_connections"] == []  # instrumented, and no long hold
+    assert ok["stats"] == {"total": 5, "idle": 4, "active": 1, "waiting": 2, "max": 15}
+    assert ok["issues"] and all(issue["severity"] == "low" for issue in ok["issues"])
+
+
+def test_m8_detect_pool_leaks_without_checkout_times_says_so(clean_pools):
+    pool = _FakeQueuePool(checkedout=2)
+    pool_inspector.register_pool("plain", pool)  # no record_pool_checkout call: no checkout times
+
+    (pool_result,) = registry.execute("detect_pool_leaks", {})["pools"]
+    assert pool_result["long_held_connections"] is None  # the driver reports no checkout time
+    assert pool_result["long_held_count"] == 0
+    assert pool_result["leak_detected"] is False
+    assert pool_result["risk_level"] == "low"
+    assert any(issue["type"] == "no_checkout_times" for issue in pool_result["issues"])
+
+
+def test_m8_detect_pool_leaks_pool_name_selects_one_pool(clean_pools):
+    import time
+
+    leaky = _FakeQueuePool()
+    pool_inspector.register_pool("leaky", leaky)
+    pool_inspector.register_pool("other", _FakeQueuePool())
+    pool_inspector.record_pool_checkout(leaky, conn_id="c-1")
+    pool_inspector._pool_meta[id(leaky)]["checkouts"][0]["ts"] = time.time() - 60
+
+    only = registry.execute("detect_pool_leaks", {"pool_name": "leaky"})
+    assert [pool["name"] for pool in only["pools"]] == ["leaky"]
+    assert only["pools_inspected"] == 1 and only["leak_detected"] is True
+
+    unknown = registry.execute("detect_pool_leaks", {"pool_name": "no-such-pool"})
+    assert not _missing_keys(unknown, DETECT_POOL_LEAKS_KEYS)
+    assert unknown["pools"] == [] and unknown["leak_detected"] is False
+    assert "no-such-pool" in unknown["message"] and "register_pool" in unknown["message"]
+    assert unknown["error"]  # the answer the tool gave before M8 for an unknown name
+
+
+def test_m8_detect_pool_leaks_threshold_parameter_and_schema(clean_pools):
+    import time
+
+    pool = _FakeQueuePool()
+    pool_inspector.register_pool("p", pool)
+    pool_inspector.record_pool_checkout(pool, conn_id="c-1")
+    pool_inspector._pool_meta[id(pool)]["checkouts"][0]["ts"] = time.time() - 45
+
+    assert registry.execute("detect_pool_leaks", {"threshold_seconds": 10})["leak_detected"] is True
+    assert registry.execute("detect_pool_leaks", {"threshold_seconds": 120})["leak_detected"] is False
+    assert registry.execute("detect_pool_leaks", {"threshold_seconds": 0})["threshold_seconds"] == 30
+
+    properties, required = _schema_params("detect_pool_leaks")
+    assert properties == {"pool_name", "threshold_seconds"} and required == set()
+
+
+# ---------- get_pool_wait_stats ----------
+
+POOL_WAIT_KEYS = ["pool_count", "pools", "message"]
+POOL_WAIT_POOL_KEYS = [
+    "name", "sample_count", "wait_count", "avg_wait_ms", "min_wait_ms", "max_wait_ms",
+    "p95_wait_ms", "timeout_count", "threads_waiting", "estimated",
+]
+
+
+def test_m8_pool_wait_stats_default_args_nothing_registered(clean_pools):
+    result = registry.execute("get_pool_wait_stats", {})
+    assert not _missing_keys(result, POOL_WAIT_KEYS)
+    assert result["pool_count"] == 0 and result["pools"] == []
+    assert "register_pool" in result["message"]
+
+
+def test_m8_pool_wait_stats_measured_waits(clean_pools):
+    pool = _FakeQueuePool(waiting=3)
+    pool_inspector.register_pool("db", pool)
+    for i in range(25):
+        pool_inspector.record_pool_wait(pool, float(i + 1))  # 1 .. 25 ms
+
+    result = registry.execute("get_pool_wait_stats", {})
+    assert not _missing_keys(result, POOL_WAIT_KEYS)
+    assert result["message"] is None
+    (entry,) = result["pools"]
+    assert not _missing_keys(entry, POOL_WAIT_POOL_KEYS)
+    assert entry["sample_count"] == 25
+    assert entry["wait_count"] is None  # the driver counts no waits; the samples are instrumented
+    assert entry["avg_wait_ms"] == 13.0 and entry["min_wait_ms"] == 1.0 and entry["max_wait_ms"] == 25.0
+    assert entry["p95_wait_ms"] == 24.0  # nearest rank: the 24th of 25 sorted samples
+    assert entry["timeout_count"] is None
+    assert entry["threads_waiting"] == 3
+    assert entry["estimated"] is False
+    assert entry["last_wait_ms"] == 25.0  # the key the tool had before M8
+
+
+def test_m8_pool_wait_stats_few_and_no_samples(clean_pools):
+    few, none = _FakeQueuePool(), _FakeQueuePool()
+    pool_inspector.register_pool("few", few)
+    pool_inspector.register_pool("none", none)
+    for i in range(5):
+        pool_inspector.record_pool_wait(few, 2.0 * (i + 1))
+
+    by_name = {entry["name"]: entry for entry in registry.execute("get_pool_wait_stats", {})["pools"]}
+    assert by_name["few"]["sample_count"] == 5 and by_name["few"]["p95_wait_ms"] is None  # under 20 samples
+    nothing = by_name["none"]
+    assert not _missing_keys(nothing, POOL_WAIT_POOL_KEYS)
+    assert nothing["sample_count"] == 0
+    assert nothing["avg_wait_ms"] is None and nothing["min_wait_ms"] is None and nothing["max_wait_ms"] is None
+    assert nothing["p95_wait_ms"] is None and nothing["estimated"] is False
+    assert "record_pool_wait" in nothing["message"]
+
+
+def test_m8_pool_wait_stats_pool_name_and_schema(clean_pools):
+    pool_inspector.register_pool("db", _FakeQueuePool())
+    pool_inspector.register_pool("other", _FakeQueuePool())
+    pool_inspector.record_pool_wait(pool_inspector._registered_pools["db"], 4.0)
+
+    only = registry.execute("get_pool_wait_stats", {"pool_name": "db"})
+    assert [entry["name"] for entry in only["pools"]] == ["db"] and only["pool_count"] == 1
+    assert only["pools"][0]["avg_wait_ms"] == 4.0
+
+    unknown = registry.execute("get_pool_wait_stats", {"pool_name": "no-such-pool"})
+    assert not _missing_keys(unknown, POOL_WAIT_KEYS)
+    assert unknown["pool_count"] == 0 and unknown["pools"] == []
+    assert "no-such-pool" in unknown["message"] and unknown["error"]
+
+    properties, required = _schema_params("get_pool_wait_stats")
+    assert properties == {"pool_name", "name"} and required == set()
+
+
+def test_m8_pool_wait_stats_p95_is_the_nearest_rank():
+    from debug_agent.inspectors.pool_inspector import _percentile
+
+    samples = [float(i) for i in range(1, 101)]
+    assert _percentile(samples, 0.95) == 95.0
+    assert _percentile([1.0, 2.0, 3.0, 4.0], 0.95) == 4.0
+    assert math.isnan(_percentile([], 0.95))

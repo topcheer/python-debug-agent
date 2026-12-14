@@ -418,8 +418,8 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_pool_details` | Detailed DB pool stats (pool size, checked-in, checked-out, overflow) |
-| `detect_pool_leaks` | Heuristic leak detection (growing pool, high wait ratio, saturation) |
-| `get_pool_wait_stats` | Connection acquire wait stats (avg, P95, max wait, timeout count) |
+| `detect_pool_leaks` | Heuristic leak check per pool: connections held longer than `threshold_seconds` (default 30), a pool at capacity with nothing idle, a growing wait queue; each pool carries `leak_detected`, `risk_level`, `issues`, `long_held_connections` and `stats` |
+| `get_pool_wait_stats` | Connection acquire wait stats per pool (samples, avg, min, max, p95 from 20 samples, requests waiting); waits come from `record_pool_wait(pool, ms)` |
 
 ### CPU Profiler Inspector
 | Tool | Description |
