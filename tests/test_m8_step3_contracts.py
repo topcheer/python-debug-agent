@@ -1,6 +1,7 @@
 """M8 step 3 contracts for the Python port (tests written first, red on the old code).
 
 - ``get_tracemalloc_stats`` under the contract of ``get_alloc_profile`` (an alias: the name stays)
+- ``get_warnings`` under its contract
 """
 
 from __future__ import annotations
@@ -110,3 +111,80 @@ def test_m8_tracemalloc_limit_depth_and_parameters(tracemalloc_off):
 
     properties, required = _schema_params("get_tracemalloc_stats")
     assert properties == {"duration_seconds", "limit"} and required == set()
+
+
+# ---------- get_warnings ----------
+
+WARNING_KEYS = ["count", "total_captured", "warnings", "filters", "file", "timestamp"]
+WARNING_ENTRY_KEYS = ["message", "category", "file", "line", "timestamp", "filename", "source_line"]
+WARNING_FILTER_KEYS = ["action", "category", "module", "message", "lineno"]
+
+
+@pytest.fixture
+def clean_warnings():
+    from debug_agent.inspectors import warnings_inspector
+
+    saved = list(warnings_inspector._warning_buffer)
+    saved_filters = list(warnings.filters)
+    warnings_inspector._warning_buffer.clear()
+    try:
+        yield warnings_inspector
+    finally:
+        warnings_inspector._warning_buffer.clear()
+        warnings_inspector._warning_buffer.extend(saved)
+        warnings.filters[:] = saved_filters
+
+
+def test_m8_warnings_default_args_nothing_captured(clean_warnings):
+    result = registry.execute("get_warnings", {})
+    assert not _missing_keys(result, WARNING_KEYS)
+    assert result["count"] == 0 and result["total_captured"] == 0 and result["warnings"] == []
+    assert result["file"] is None and result["timestamp"] is None  # no file, and the hook sees no time
+    assert isinstance(result["filters"], list)
+    for warning_filter in result["filters"]:
+        assert not _missing_keys(warning_filter, WARNING_FILTER_KEYS)
+    # The keys the tool had before stay.
+    assert result["buffer_capacity"] == 200 and result["returned"] == 0
+    assert result["active_filters"] == result["filters"] and result["filter_count"] == len(result["filters"])
+
+
+def test_m8_warnings_lists_newest_last_and_filters_by_category(clean_warnings, monkeypatch):
+    # pytest's warnings plugin swaps warnings.showwarning for the duration of a test; put the
+    # agent's hook back so the warnings of this test go where the process's would go.
+    monkeypatch.setattr(warnings, "showwarning", clean_warnings._capture_showwarning)
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.warn("first: the old way is going away", DeprecationWarning, stacklevel=1)
+        warnings.warn("second: unsupported use", UserWarning, stacklevel=1)
+        warnings.warn("third: deprecated again", DeprecationWarning, stacklevel=1)
+
+    result = registry.execute("get_warnings", {})
+    assert not _missing_keys(result, WARNING_KEYS)
+    assert result["count"] == 3 and result["total_captured"] == 3
+    assert [w["message"] for w in result["warnings"]] == [
+        "first: the old way is going away", "second: unsupported use", "third: deprecated again",
+    ]  # newest last, as the contract says
+    for warning in result["warnings"]:
+        assert not _missing_keys(warning, WARNING_ENTRY_KEYS)
+        assert warning["file"].endswith("test_m8_step3_contracts.py") and isinstance(warning["line"], int)
+        assert warning["filename"] == warning["file"] and warning["timestamp"] is None
+    assert result["warnings"][0]["category"] == "DeprecationWarning"
+    assert result["returned"] == 3 and result["buffer_capacity"] == 200
+
+    only = registry.execute("get_warnings", {"category": "deprecation"})
+    assert [w["message"] for w in only["warnings"]] == ["first: the old way is going away", "third: deprecated again"]
+    assert only["count"] == 2 and only["total_captured"] == 3
+
+    last = registry.execute("get_warnings", {"limit": 1})
+    assert [w["message"] for w in last["warnings"]] == ["third: deprecated again"]  # the newest one
+    assert len(registry.execute("get_warnings", {"limit": 5000})["warnings"]) == 3
+    assert len(registry.execute("get_warnings", {"limit": 0})["warnings"]) == 3  # an invalid limit is the default
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", SyntaxWarning)
+        filtered = registry.execute("get_warnings", {})
+    syntax = next(f for f in filtered["filters"] if f["category"] == "SyntaxWarning")
+    assert syntax == {"action": "error", "message": "", "category": "SyntaxWarning", "module": "", "lineno": 0}
+
+    properties, required = _schema_params("get_warnings")
+    assert properties == {"limit", "category"} and required == set()

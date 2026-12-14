@@ -46,24 +46,49 @@ warnings.showwarning = _capture_showwarning
 # ─── Tools ───────────────────────────────────────────────────────────────────
 
 
+WARNINGS_LIMIT_DEFAULT = 50
+WARNINGS_LIMIT_MAX = 200
+
+
 @debug_tool(
     "get_warnings",
-    "List captured runtime warnings (message, category, filename, line) and active warning filters",
+    "The warnings the process emitted and the agent captured, newest last, and the warning filters in force",
+    {
+        "limit": ToolParam("How many warnings to return at most, the newest ones (default 50, 1 to 200)", required=False),
+        "category": ToolParam("Only the warnings whose category contains this text, case-insensitive", required=False),
+    },
 )
 def get_warnings(
-    limit: int = ToolParam("Max number of recent warnings to return (default 50)", required=False, default=50),
+    limit: int = ToolParam(
+        "How many warnings to return at most, the newest ones (default 50, 1 to 200)", required=False, default=WARNINGS_LIMIT_DEFAULT
+    ),
+    category: str | None = ToolParam(
+        "Only the warnings whose category contains this text, case-insensitive", required=False
+    ),
 ) -> dict:
     with _warnings_lock:
         entries = list(_warning_buffer)
 
-    total = len(entries)
-    n = positive_int(limit, 0)
-    if n:
-        entries = entries[-n:]
-    # Most recent first
-    entries = list(reversed(entries))
+    total = len(entries)  # before limit and category were applied
+    needle = str(category).strip().lower() if category else None
+    if needle:
+        entries = [entry for entry in entries if needle in str(entry.get("category", "")).lower()]
+    n = min(positive_int(limit, WARNINGS_LIMIT_DEFAULT), WARNINGS_LIMIT_MAX)
+    chosen = entries[-n:]  # the newest ones, newest last
+    listed = [
+        {
+            "message": entry.get("message"),
+            "category": entry.get("category"),
+            "file": entry.get("filename"),  # the file the warning points at
+            "line": entry.get("line"),
+            "timestamp": None,  # the hook Python calls is given no time
+            "filename": entry.get("filename"),  # the key the entry had before
+            "source_line": entry.get("source_line"),  # the key the entry had before
+        }
+        for entry in chosen
+    ]
 
-    # Also report the active warning filters
+    # The warning filters in force
     filters = []
     for f in warnings.filters:
         action, msg, cat, mod, lineno = f
@@ -78,10 +103,15 @@ def get_warnings(
         )
 
     return {
+        "count": len(listed),
         "total_captured": total,
-        "returned": len(entries),
+        "warnings": listed,
+        "filters": filters,
+        "file": None,  # Python shows warnings through the hook (stderr by default): there is no file
+        "timestamp": None,
+        # Keys this tool returned before stay.
+        "returned": len(listed),
         "buffer_capacity": _warning_buffer.maxlen,
-        "warnings": entries,
         "active_filters": filters,
         "filter_count": len(filters),
     }
