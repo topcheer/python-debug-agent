@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import dis
 import inspect
 import json
 import os
@@ -215,11 +216,26 @@ def _raise_and_catch(times: int, kind=ValueError) -> None:
             pass
 
 
-import dis as _dis
+def _line_of_instruction(instruction):
+    """The source line of an instruction, on every interpreter the package runs on.
 
-RAISE_LINE = next(  # the line of the `raise` statement, read from the bytecode of this interpreter
-    _instruction.positions.lineno for _instruction in _dis.get_instructions(_raise_and_catch) if _instruction.opname == "RAISE_VARARGS"
-)
+    ``dis.Instruction.positions`` exists from 3.11. Before it only the first instruction of a
+    line carries ``starts_line`` (and from 3.14 it is False on the others), so the last line seen
+    is carried forward.
+    """
+    positions = getattr(instruction, "positions", None)
+    if positions is not None and positions.lineno is not None:
+        return positions.lineno
+    return instruction.starts_line or None
+
+
+RAISE_LINE = None  # the line of the `raise` statement, read from the bytecode of this interpreter
+_seen_line = None
+for _instruction in dis.get_instructions(_raise_and_catch):
+    _seen_line = _line_of_instruction(_instruction) or _seen_line
+    if _instruction.opname == "RAISE_VARARGS":
+        RAISE_LINE = _seen_line
+        break
 
 
 class _Raiser(threading.Thread):
