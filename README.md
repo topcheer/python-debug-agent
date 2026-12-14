@@ -190,7 +190,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 ### Runtime Inspector
 | Tool | Description |
 |------|-------------|
-| `get_gc_stats` | gc.get_stats() generation details |
+| `get_gc_stats` | Garbage collector statistics: `collection_count` and `generation_counts` (collections per generation, `gc.get_stats()`), `garbage_count`, `total_objects`, `allocation_counts` (allocations since the last collection, `gc.get_count()`); under `python` the per-generation collected and uncollectable counts, thresholds and debug flags (`pause_total_ms`, `heap_size_bytes` and `last_gc` are null: Python reports none) |
 | `get_memory_summary` | Get process memory usage: RSS, VMS, and Python heap info |
 | `trigger_gc` | Force garbage collection *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 | `get_thread_summary` | The threads of the process: `total_threads`, `daemon_threads`, and up to 100 entries with `name`, `id` and `daemon` (`state`, `thread_states` and `peak_threads` are null: Python reports none) |

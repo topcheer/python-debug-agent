@@ -28,13 +28,35 @@ def reset_gc_cooldown() -> None:
         _last_gc_at = None
 
 
-@debug_tool("get_gc_stats", "Get garbage collector statistics: collection counts per generation")
+@debug_tool("get_gc_stats", "Garbage collector statistics: collections per generation, objects tracked, uncollectable garbage")
 def get_gc_stats() -> dict:
-    counts = gc.get_count()  # (gen0, gen1, gen2) counts
+    stats = gc.get_stats()  # one entry per generation: collections, collected, uncollectable
+    generation_counts = {f"gen{i}": int(s["collections"]) for i, s in enumerate(stats)}
+    allocations = gc.get_count()  # allocations since the last collection of each generation
+    threshold = gc.get_threshold()
     return {
-        "generation_counts": {"gen0": counts[0], "gen1": counts[1], "gen2": counts[2]},
-        "garbage_count": len(gc.garbage),
-        "total_objects": len(gc.get_objects()),
+        "collection_count": sum(generation_counts.values()),
+        "generation_counts": generation_counts,
+        "pause_total_ms": None,  # the runtime reports no stop time of its collections
+        "heap_size_bytes": None,  # the collector measures no live heap (get_memory_summary reports RSS)
+        "last_gc": None,  # the runtime records no end time of the last collection
+        "error": None,
+        "garbage_count": len(gc.garbage),  # counts objects, not collections
+        "total_objects": len(gc.get_objects()),  # counts objects, not collections
+        "allocation_counts": {"gen0": allocations[0], "gen1": allocations[1], "gen2": allocations[2]},
+        "python": {
+            "generations": [
+                {
+                    "generation": i,
+                    "collections": int(s["collections"]),
+                    "collected": int(s["collected"]),
+                    "uncollectable": int(s["uncollectable"]),
+                }
+                for i, s in enumerate(stats)
+            ],
+            "thresholds": {"gen0": threshold[0], "gen1": threshold[1], "gen2": threshold[2]},
+            "debug_flags": gc.get_debug(),
+        },
     }
 
 

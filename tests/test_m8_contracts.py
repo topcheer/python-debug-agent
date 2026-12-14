@@ -21,6 +21,7 @@ from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
 from debug_agent.inspectors import (
     config_inspector,
     health_inspector,
+    locks_inspector,
     logging_inspector,
     pool_inspector,
     redis as redis_inspector,
@@ -1010,3 +1011,35 @@ def test_m8_recent_logs_entries_and_filters(clean_log_buffer, debug_loggers):
 
     properties, required = _schema_params("get_recent_logs")
     assert properties == {"limit", "level", "source", "contains", "since_seconds"} and required == set()
+
+
+# ---------- get_gc_stats (rework) ----------
+
+GC_STATS_KEYS = ["collection_count", "generation_counts", "pause_total_ms", "heap_size_bytes", "last_gc", "error"]
+
+
+def test_m8_gc_stats_counts_collections_per_generation():
+    import gc
+
+    before = registry.execute("get_gc_stats", {})
+    gc.collect(generation=0)  # at least one more collection of generation 0
+    after = registry.execute("get_gc_stats", {})
+
+    for result in (before, after):
+        assert not _missing_keys(result, GC_STATS_KEYS)
+        counts = result["generation_counts"]
+        assert sorted(counts) == ["gen0", "gen1", "gen2"]
+        assert all(isinstance(v, int) and v >= 0 for v in counts.values())
+        assert result["collection_count"] == sum(counts.values())
+        assert result["pause_total_ms"] is None  # Python reports no stop time
+        assert result["heap_size_bytes"] is None  # the collector measures no live heap (get_memory_summary does)
+        assert result["last_gc"] is None and result["error"] is None
+        assert isinstance(result["garbage_count"], int) and isinstance(result["total_objects"], int)  # keys from before
+        # allocation_counts is what generation_counts returned before M8: gc.get_count(), allocations since the last collection
+        assert sorted(result["allocation_counts"]) == ["gen0", "gen1", "gen2"]
+        assert result["allocation_counts"]["gen0"] >= 0
+
+    assert after["generation_counts"]["gen0"] >= before["generation_counts"]["gen0"] + 1
+    assert after["generation_counts"] == {f"gen{i}": s["collections"] for i, s in enumerate(gc.get_stats())}
+    assert not _missing_keys(after["python"], ["generations", "thresholds", "debug_flags"])
+    assert after["python"]["thresholds"] == {"gen0": gc.get_threshold()[0], "gen1": gc.get_threshold()[1], "gen2": gc.get_threshold()[2]}

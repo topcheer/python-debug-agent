@@ -67,28 +67,10 @@ def get_object_counts(limit: int = ToolParam("Max number of type entries to retu
     }
 
 
-@debug_tool(
-    "get_gc_stats",
-    "Get garbage collector statistics: collections, collected, and uncollectable counts per generation",
-)
-def get_gc_stats() -> dict:
-    stats = gc.get_stats()
-    threshold = gc.get_threshold()
-    return {
-        "generations": [
-            {
-                "generation": i,
-                "collections": s["collections"],
-                "collected": s["collected"],
-                "uncollectable": s["uncollectable"],
-            }
-            for i, s in enumerate(stats)
-        ],
-        "thresholds": {"gen0": threshold[0], "gen1": threshold[1], "gen2": threshold[2]},
-        "current_counts": {"gen0": gc.get_count()[0], "gen1": gc.get_count()[1], "gen2": gc.get_count()[2]},
-        "garbage_list_size": len(gc.garbage),
-        "debug_flags": gc.get_debug(),
-    }
+# get_gc_stats lives in runtime.py (the M8 contract). An earlier registration of the
+# same name here never reached the model: runtime.py's import came later and replaced
+# it. Its per-generation collected / uncollectable counts, thresholds and debug flags
+# are reported under the `python` key of that tool.
 
 
 @debug_tool(
