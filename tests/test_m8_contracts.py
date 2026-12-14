@@ -13,11 +13,17 @@ from __future__ import annotations
 import json
 import math
 import types
+from datetime import datetime
 
 import pytest
 
 from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
-from debug_agent.inspectors import pool_inspector, redis as redis_inspector, security_inspector
+from debug_agent.inspectors import (
+    pool_inspector,
+    redis as redis_inspector,
+    scheduler_inspector,
+    security_inspector,
+)
 from debug_agent.tool_registry import registry
 
 
@@ -494,3 +500,104 @@ def test_m8_redis_latency_client_name_and_schema(clean_redis):
 
     properties, required = _schema_params("get_redis_latency")
     assert properties == {"client_name", "samples"} and required == set()
+
+
+# ---------- get_job_history ----------
+
+JOB_HISTORY_KEYS = ["job_count", "jobs", "available", "message"]
+JOB_HISTORY_JOB_KEYS = [
+    "job_name", "total_runs", "successful", "failed", "avg_duration_ms", "last_run", "last_status", "last_error", "history",
+]
+JOB_HISTORY_ENTRY_KEYS = ["started_at", "duration_ms", "status", "error"]
+
+
+@pytest.fixture
+def clean_jobs():
+    saved = {name: dict(job) for name, job in scheduler_inspector._scheduled_jobs.items()}
+    scheduler_inspector._scheduled_jobs.clear()
+    try:
+        yield scheduler_inspector
+    finally:
+        scheduler_inspector._scheduled_jobs.clear()
+        scheduler_inspector._scheduled_jobs.update(saved)
+
+
+def test_m8_job_history_default_args_nothing_registered(clean_jobs):
+    result = registry.execute("get_job_history", {})
+    assert not _missing_keys(result, JOB_HISTORY_KEYS)
+    assert result["job_count"] == 0 and result["jobs"] == [] and result["available"] is None
+    assert "register_scheduled_job" in result["message"]
+
+
+def test_m8_job_history_reports_every_registered_job(clean_jobs):
+    clean_jobs.register_scheduled_job("cleanup", "every 30s", job_fn=lambda: "ok")
+    clean_jobs.register_scheduled_job("report", "daily")
+
+    def boom():
+        raise RuntimeError("report failed: disk full")
+
+    clean_jobs.register_scheduled_job("boom", "hourly", job_fn=boom)
+    clean_jobs.record_job_run("report", "success", details="done")            # no duration known
+    clean_jobs.record_job_run("report", "failed", details="Traceback: lost")  # no duration known
+    clean_jobs.run_job("cleanup")
+    with pytest.raises(RuntimeError):
+        clean_jobs.run_job("boom")
+
+    result = registry.execute("get_job_history", {})
+    assert not _missing_keys(result, JOB_HISTORY_KEYS)
+    assert result["message"] is None and result["job_count"] == 3
+    by_name = {job["job_name"]: job for job in result["jobs"]}
+    assert sorted(by_name) == ["boom", "cleanup", "report"]
+
+    cleanup = by_name["cleanup"]
+    assert not _missing_keys(cleanup, JOB_HISTORY_JOB_KEYS)
+    assert cleanup["total_runs"] == 1 and cleanup["successful"] == 1 and cleanup["failed"] == 0
+    assert cleanup["last_status"] == "success" and cleanup["last_error"] is None
+    assert datetime.fromisoformat(cleanup["last_run"]).utcoffset() is not None  # RFC 3339 with an offset
+    assert cleanup["avg_duration_ms"] >= 0
+    (run,) = cleanup["history"]
+    assert not _missing_keys(run, JOB_HISTORY_ENTRY_KEYS)
+    assert run["status"] == "success" and run["error"] is None and run["duration_ms"] >= 0
+    assert run["started_at"] <= cleanup["last_run"] and run["details"] == "ok"  # the key the entry had before
+    assert cleanup["schedule"] == "every 30s"  # the key the tool had before M8
+
+    report = by_name["report"]
+    assert report["total_runs"] == 2 and report["successful"] == 1 and report["failed"] == 1
+    assert report["avg_duration_ms"] is None  # no run of this job reported a duration
+    assert report["last_status"] == "failed" and report["last_error"] == "Traceback: lost"
+    assert [run["status"] for run in report["history"]] == ["failed", "success"]  # newest first
+    assert all(run["duration_ms"] is None for run in report["history"])
+
+    failed = by_name["boom"]
+    assert failed["successful"] == 0 and failed["failed"] == 1
+    assert "disk full" in failed["last_error"] and "disk full" in failed["history"][0]["error"]
+
+
+def test_m8_job_history_job_name_limit_and_unknown_name(clean_jobs):
+    clean_jobs.register_scheduled_job("a", "*/5 * * * *")
+    clean_jobs.register_scheduled_job("b", "daily")
+    for i in range(30):
+        clean_jobs.record_job_run("a", "success", details=f"run {i}", duration_ms=2.0)
+
+    only = registry.execute("get_job_history", {"job_name": "a", "limit": 5})
+    assert not _missing_keys(only, JOB_HISTORY_KEYS)
+    assert only["job_count"] == 1 and [job["job_name"] for job in only["jobs"]] == ["a"]
+    (job,) = only["jobs"]
+    assert job["total_runs"] == 30 and len(job["history"]) == 5 and job["history"][0]["details"] == "run 29"
+    assert job["avg_duration_ms"] == 2.0
+    # The keys the tool returned before M8, when a job name was given.
+    assert only["job_name"] == "a" and only["schedule"] == "*/5 * * * *" and only["total_runs"] == 30
+    assert only["last_status"] == "success" and len(only["history"]) == 5 and only["last_run"] == job["last_run"]
+
+    assert len(registry.execute("get_job_history", {"job_name": "a"})["jobs"][0]["history"]) == 30
+    assert len(registry.execute("get_job_history", {"job_name": "a", "limit": 2000})["jobs"][0]["history"]) == 30
+    assert len(registry.execute("get_job_history", {"job_name": "a", "limit": 0})["jobs"][0]["history"]) == 30
+
+    unknown = registry.execute("get_job_history", {"job_name": "no-such-job"})
+    assert not _missing_keys(unknown, JOB_HISTORY_KEYS)
+    assert unknown["error"] == "No custom job registered for 'no-such-job'"  # the answer the tool gave before M8
+    assert unknown["available"] == ["a", "b"] and unknown["job_count"] == 2 and unknown["jobs"] == []
+    assert "no-such-job" in unknown["message"] and "register_scheduled_job" in unknown["message"]
+
+    properties, required = _schema_params("get_job_history")
+    assert properties == {"job_name", "limit"} and required == set()

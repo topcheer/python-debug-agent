@@ -472,7 +472,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_scheduled_jobs` | List scheduled jobs from APScheduler, Celery beat, or custom registrations |
-| `get_job_history` | Get execution history for a specific scheduled job |
+| `get_job_history` | Recent runs of registered scheduled jobs, every job or one by `job_name`: runs, successes, failures, average duration, last run and error, newest `limit` history entries (started_at, duration_ms, status, error); durations come from `record_job_run(name, status, details, duration_ms, error)` |
 | `run_scheduled_job_now` | Manually trigger a registered scheduled job and record its result *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
 
 ### Security Inspector

@@ -8,7 +8,8 @@ Register custom scheduled jobs at runtime:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from debug_agent.tool_registry import debug_tool, ToolParam, positive_int
@@ -38,15 +39,30 @@ def register_scheduled_job(name: str, schedule: str, job_fn=None) -> None:
     }
 
 
-def record_job_run(name: str, status: str, details: Any = None) -> None:
-    """Record an execution for a registered job (call from the scheduler loop)."""
+def record_job_run(name: str, status: str, details: Any = None, duration_ms: float | None = None, error: Any = None) -> None:
+    """Record an execution for a registered job (call from the scheduler loop).
+
+    *duration_ms* (how long the run took) and *error* (the failure, for a run that failed)
+    are optional; without them the job's history reports null for them.
+    """
     job = _scheduled_jobs.get(name)
     if job is None:
         return
-    now = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    started = now
+    if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) and duration_ms >= 0:
+        started = (now_dt - timedelta(milliseconds=float(duration_ms))).isoformat()
     job["last_run"] = now
     job["last_status"] = status
-    job["history"].append({"timestamp": now, "status": status, "details": details})
+    job["history"].append({
+        "timestamp": now,
+        "started_at": started,
+        "duration_ms": float(duration_ms) if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool) else None,
+        "status": status,
+        "details": details,
+        "error": error,
+    })
     # Cap history to last 100 runs
     if len(job["history"]) > 100:
         job["history"] = job["history"][-100:]
@@ -155,35 +171,93 @@ def get_scheduled_jobs() -> dict:
     return {"count": len(jobs), "jobs": jobs}
 
 
+def _history_entry(entry: dict) -> dict:
+    """One run under the contract of get_job_history (M8): the keys the entry had, plus
+    started_at, duration_ms and error. A failure recorded with its traceback under
+    ``details`` reports that text as its error."""
+    out = dict(entry)
+    out.setdefault("started_at", entry.get("timestamp"))
+    out.setdefault("duration_ms", None)
+    out.setdefault("error", None)
+    if out["error"] is None and entry.get("status") == "failed":
+        out["error"] = entry.get("details")
+    return out
+
+
 @debug_tool(
     "get_job_history",
-    "Get execution history for a specific scheduled job",
+    "Recent runs of registered scheduled jobs: runs, successes, failures, average duration, last run, newest history entries",
+    {
+        "job_name": ToolParam("Only this job. Omitted: every registered job.", required=False),
+        "limit": ToolParam("History entries to return per job, newest first (default 50, 1 to 500)", required=False),
+    },
 )
 def get_job_history(
-    job_name: str = ToolParam("Name of the scheduled job"),
-    limit: int = ToolParam("Max history entries to return (default 50)", required=False, default=50),
+    job_name: str | None = None,
+    limit: int = ToolParam(
+        "History entries to return per job, newest first (default 50, 1 to 500)", required=False, default=50
+    ),
 ) -> dict:
-    job = _scheduled_jobs.get(str(job_name))
-    if job is None:
+    jobs = dict(_scheduled_jobs)
+    wanted = str(job_name) if job_name is not None else None
+    if wanted is not None and wanted not in jobs:
         return {
-            "error": f"No custom job registered for '{job_name}'",
+            "error": f"No custom job registered for '{wanted}'",
             "note": "History is only tracked for jobs registered via register_scheduled_job().",
-            "available": list(_scheduled_jobs.keys()),
+            "available": list(jobs.keys()),
+            "job_count": len(jobs),
+            "jobs": [],
+            "message": (
+                f"No job is registered under the name '{wanted}'. "
+                "Register it with register_scheduled_job(name, schedule)."
+            ),
+        }
+    if wanted is not None:
+        jobs = {wanted: jobs[wanted]}
+
+    if not jobs:
+        return {
+            "job_count": 0,
+            "jobs": [],
+            "available": None,
+            "message": (
+                "No scheduled jobs registered. Register one with register_scheduled_job(name, schedule); "
+                "its runs are recorded with record_job_run(name, status)."
+            ),
         }
 
-    history = job.get("history", [])
-    n = positive_int(limit, 0)
-    if n:
-        history = history[-n:]
+    n = min(500, positive_int(limit, 50))  # 1 to 500; anything else is the default
+    reports: list[dict] = []
+    for name, job in jobs.items():
+        history = job.get("history", [])
+        durations = [e["duration_ms"] for e in history if isinstance(e.get("duration_ms"), (int, float))]
+        last_failed = next((e for e in reversed(history) if e.get("status") == "failed"), None)
+        reports.append({
+            "job_name": name,
+            "total_runs": len(history),
+            "successful": sum(1 for e in history if e.get("status") == "success"),
+            "failed": sum(1 for e in history if e.get("status") == "failed"),
+            "avg_duration_ms": round(sum(durations) / len(durations), 3) if durations else None,
+            "last_run": job.get("last_run"),
+            "last_status": job.get("last_status"),
+            "last_error": _history_entry(last_failed).get("error") if last_failed else None,
+            "history": [_history_entry(e) for e in reversed(history[-n:])],
+            "schedule": job.get("schedule"),  # the key the tool had before M8
+        })
 
-    return {
-        "job_name": job_name,
-        "schedule": job.get("schedule"),
-        "last_run": job.get("last_run"),
-        "last_status": job.get("last_status"),
-        "total_runs": len(job.get("history", [])),
-        "history": list(reversed(history)),
-    }
+    result: dict[str, Any] = {"job_count": len(reports), "jobs": reports, "available": None, "message": None}
+    if wanted is not None:
+        # The keys the tool returned before M8, when one job was asked for.
+        (report,) = reports
+        result.update({
+            "job_name": wanted,
+            "schedule": report["schedule"],
+            "last_run": report["last_run"],
+            "last_status": report["last_status"],
+            "total_runs": report["total_runs"],
+            "history": report["history"],
+        })
+    return result
 
 
 # ─── Convenience: execute + record a job on demand ─────────────────────────────
@@ -197,13 +271,20 @@ def run_job(name: str) -> Any:
     fn = job.get("job_fn")
     if fn is None:
         raise ValueError(f"Job '{name}' has no callable attached")
+    started = time.perf_counter()
     try:
         result = fn()
-        record_job_run(name, "success", details=str(result) if result is not None else None)
+        record_job_run(
+            name, "success", details=str(result) if result is not None else None,
+            duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
+        )
         return result
-    except Exception:
+    except Exception as exc:
         import traceback
-        record_job_run(name, "failed", details=traceback.format_exc())
+        record_job_run(
+            name, "failed", details=traceback.format_exc(), error=str(exc),
+            duration_ms=round((time.perf_counter() - started) * 1000.0, 3),
+        )
         raise
 
 
