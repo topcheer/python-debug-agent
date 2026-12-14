@@ -12,7 +12,7 @@ Register auth configs and session stores at runtime:
 from __future__ import annotations
 
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from debug_agent.redaction import hash_identifier, is_sensitive_key, redact_string, redact_value
@@ -175,10 +175,12 @@ def _detect_cors_from_frameworks() -> dict | None:
                         "source": "Flask-CORS",
                         "origins": opts.get("origins", resources.get("origins", [])),
                         "methods": opts.get("methods"),
-                        "allow_headers": opts.get("allow_headers"),
+                        "headers": opts.get("allow_headers"),
                         "expose_headers": opts.get("expose_headers"),
-                        "supports_credentials": opts.get("supports_credentials"),
+                        "allow_credentials": opts.get("supports_credentials"),
                         "max_age": opts.get("max_age"),
+                        "supports_credentials": opts.get("supports_credentials"),
+                        "resources": _as_list(resources),
                     }
     except Exception:
         pass
@@ -188,13 +190,19 @@ def _detect_cors_from_frameworks() -> dict | None:
         from django.conf import settings  # type: ignore
 
         if getattr(settings, "CONFIGURED", False):
+            allow_all = getattr(settings, "CORS_ALLOW_ALL_ORIGINS", getattr(settings, "CORS_ORIGIN_ALLOW_ALL", False))
             return {
                 "source": "django-cors-headers",
-                "origins": list(getattr(settings, "CORS_ALLOWED_ORIGINS", []) or []),
-                "allow_all": getattr(settings, "CORS_ALLOW_ALL_ORIGINS", False),
+                "origins": list(
+                    getattr(settings, "CORS_ALLOWED_ORIGINS", getattr(settings, "CORS_ORIGIN_WHITELIST", [])) or []
+                ),
+                "allow_all": allow_all,
                 "methods": list(getattr(settings, "CORS_ALLOW_METHODS", []) or []),
-                "allow_headers": list(getattr(settings, "CORS_ALLOW_HEADERS", []) or []),
+                "headers": list(getattr(settings, "CORS_ALLOW_HEADERS", []) or []),
+                "expose_headers": list(getattr(settings, "CORS_EXPOSE_HEADERS", []) or []),
                 "allow_credentials": getattr(settings, "CORS_ALLOW_CREDENTIALS", False),
+                "max_age": getattr(settings, "CORS_PREFLIGHT_MAX_AGE", None),
+                "resources": None,
             }
     except Exception:
         pass
@@ -235,47 +243,240 @@ def get_auth_config() -> dict:
 
 @debug_tool(
     "get_active_sessions",
-    "List active user sessions from registered session backends",
+    "List active user sessions from registered session stores (session IDs are hashed)",
+    {"store_name": ToolParam("Only this store. Omitted: every registered store.", required=False)},
 )
-def get_active_sessions() -> dict:
-    if not _session_stores:
+def get_active_sessions(store_name: str | None = None) -> dict:
+    stores = dict(_session_stores)
+    if store_name:
+        if store_name not in stores:
+            return {
+                "stores": [],
+                "total_sessions": 0,
+                "sessions": [],
+                "message": (
+                    f"No session store is registered under the name '{store_name}'. "
+                    "Register it with register_session_store(name, store)."
+                ),
+            }
+        stores = {store_name: stores[store_name]}
+
+    if not stores:
         return {
             "stores": [],
             "total_sessions": 0,
+            "sessions": [],
             "message": "No session stores registered. Use register_session_store(name, store).",
         }
 
     all_sessions: list[dict] = []
     stores_summary: list[dict] = []
-    for store_name, store in _session_stores.items():
-        result = _query_session_store(store_name, store)
+    for name, store in stores.items():
+        result = _query_session_store(name, store)
         if isinstance(result, list):
-            all_sessions.extend(result)
-            stores_summary.append({"name": store_name, "sessions": len(result)})
+            sessions = [_with_common_session_keys(item) for item in result]
+            all_sessions.extend(sessions)
+            stores_summary.append({"name": name, "active_count": len(sessions), "sessions": sessions, "error": None})
         else:
-            stores_summary.append(result)
+            stores_summary.append({
+                "name": name,
+                "active_count": None,
+                "sessions": None,
+                "error": result.get("error"),
+            })
 
     return {
         "total_sessions": len(all_sessions),
         "stores": stores_summary,
-        "sessions": all_sessions,
+        "sessions": all_sessions,  # the flat list of every store's sessions
+        "message": None,
     }
+
+
+def _rfc3339(value: Any) -> Any:
+    """A session timestamp as RFC 3339 when it can be converted; anything else as it came."""
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        seconds = value / 1000.0 if value > 1e12 else value  # milliseconds or seconds since the epoch
+        try:
+            return datetime.fromtimestamp(seconds, tz=timezone.utc).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return value
+    return value
+
+
+def _with_common_session_keys(sanitized: dict) -> dict:
+    """The common keys of one session (M8 contract of get_active_sessions) next to the store's own."""
+    entry = dict(sanitized)
+    entry["user"] = entry.get("user")
+    entry["created_at"] = _rfc3339(entry.get("created_at") if entry.get("created_at") is not None else entry.get("created"))
+    expires = next((entry[k] for k in ("expires_at", "expires", "expiry", "expiration") if entry.get(k) is not None), None)
+    entry["expires_at"] = _rfc3339(expires)
+    return entry
+
+
+def _as_list(value: Any) -> list[str] | None:
+    """A list of strings as written; one value on its own becomes a one-item list."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [str(item) for item in value]
+    if isinstance(value, dict):  # Flask-CORS resources: the patterns are the keys
+        return [str(key) for key in value]
+    return None
+
+
+def _upper(value: Any) -> list[str] | None:
+    items = _as_list(value)
+    return [item.upper() for item in items] if items is not None else None
+
+
+def _as_bool(value: Any) -> bool | None:
+    return None if value is None else bool(value)
+
+
+def _as_max_age(value: Any) -> int | None:
+    """Preflight cache time in seconds; a timedelta is accepted too."""
+    if value is None:
+        return None
+    if isinstance(value, timedelta):
+        return int(value.total_seconds())
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return int(value)
+    return None
+
+
+def _cors_from_registered() -> dict | None:
+    """A policy the host registered with ``register_auth_config("cors", {...})``."""
+    cfg = _auth_configs.get("cors")
+    if not isinstance(cfg, dict):
+        return None
+    credentials = cfg.get("supports_credentials")
+    if credentials is None:
+        credentials = cfg.get("allow_credentials")
+    return {
+        "source": "register_auth_config",
+        "origins": _as_list(cfg.get("origins")),
+        "allow_all": _as_bool(cfg.get("allow_all")),
+        "methods": cfg.get("methods") if cfg.get("methods") is not None else cfg.get("allow_methods"),
+        "headers": cfg.get("allow_headers") if cfg.get("allow_headers") is not None else cfg.get("headers"),
+        "expose_headers": cfg.get("expose_headers"),
+        "allow_credentials": credentials,
+        "max_age": cfg.get("max_age"),
+        "supports_credentials": credentials,
+        "resources": _as_list(cfg.get("resources")),
+    }
+
+
+def _cors_from_starlette() -> dict | None:
+    """Starlette's CORSMiddleware on a FastAPI app registered with ``register_fastapi_app``."""
+    try:
+        from debug_agent.inspectors.fastapi_ext import _registered_apps
+    except Exception:
+        return None
+    for app in list(_registered_apps.values()):
+        for middleware in getattr(app, "user_middleware", None) or []:
+            if getattr(middleware, "cls", None) is None or getattr(middleware.cls, "__name__", "") != "CORSMiddleware":
+                continue
+            kwargs = getattr(middleware, "kwargs", None) or {}
+            options = getattr(middleware, "options", None) or kwargs
+            credentials = _as_bool(options.get("allow_credentials"))
+            return {
+                "source": "Starlette CORSMiddleware",
+                "origins": _as_list(options.get("allow_origins")),
+                "allow_all": None,
+                "methods": _upper(options.get("allow_methods")),
+                "headers": _upper(options.get("allow_headers")),
+                "expose_headers": _upper(options.get("expose_headers")),
+                "allow_credentials": credentials,
+                "max_age": _as_max_age(options.get("max_age")),
+                "supports_credentials": credentials,
+                "resources": None,
+            }
+    return None
+
+
+_AGENT_CORS_METHODS = ["GET", "POST", "OPTIONS"]  # what cors_headers() in middleware.py answers
+_AGENT_CORS_HEADERS = ["CONTENT-TYPE", "AUTHORIZATION", "X-API-KEY"]
 
 
 @debug_tool(
     "get_cors_config",
-    "Show CORS configuration: allowed origins, methods, headers, credentials",
+    "Show the CORS policy in effect: allowed origins, methods, headers, credentials, max age and where it was read from",
 )
 def get_cors_config() -> dict:
-    detected = _detect_cors_from_frameworks()
-    if detected:
-        return {"detected": True, **detected}
+    from debug_agent.config import AgentConfig
 
-    return {
+    result: dict[str, Any] = {
         "detected": False,
-        "message": (
-            "No CORS configuration auto-detected. Register one via "
-            "register_auth_config('cors', {...}) or install Flask-CORS / "
-            "django-cors-headers."
-        ),
+        "source": None,
+        "origins": None,
+        "allow_all_origins": None,
+        "methods": None,
+        "headers": None,
+        "expose_headers": None,
+        "allow_credentials": None,
+        "max_age": None,
+        "message": None,
     }
+
+    policy = _cors_from_registered() or _cors_from_starlette() or _detect_cors_from_frameworks()
+    if policy is not None:
+        origins = _as_list(policy.get("origins"))
+        allow_all = policy.get("allow_all")
+        if allow_all is None and origins is not None:
+            allow_all = "*" in origins
+        credentials = policy.get("allow_credentials")
+        if credentials is None:
+            credentials = policy.get("supports_credentials")
+        result.update({
+            "detected": True,
+            "source": policy.get("source"),
+            "origins": origins,
+            "allow_all_origins": _as_bool(allow_all),
+            "methods": _upper(policy.get("methods")),
+            "headers": _upper(policy.get("headers")),
+            "expose_headers": _upper(policy.get("expose_headers")),
+            "allow_credentials": _as_bool(credentials),
+            "max_age": _as_max_age(policy.get("max_age")),
+            # Keys this tool returned before M8 stay.
+            "allow_all": _as_bool(policy.get("allow_all")),
+            "supports_credentials": _as_bool(credentials),
+            "resources": policy.get("resources"),
+        })
+        return result
+
+    # Nothing from the host: the keys describe the debug agent's own endpoints.
+    config = AgentConfig.from_env()
+    origin = config.cors_origin or "*"
+    same_origin_only = bool(config.api_key) and origin == "*"  # cors_headers() emits nothing then
+    result.update({
+        "detected": True,
+        "source": "debug-agent",
+        "origins": [origin],
+        "allow_all_origins": origin == "*",
+        "methods": list(_AGENT_CORS_METHODS),
+        "headers": list(_AGENT_CORS_HEADERS),
+        "expose_headers": None,
+        "allow_credentials": False,
+        "max_age": None,
+        "message": (
+            "No CORS policy of the application was found, so the keys describe the debug agent's "
+            "own endpoints. Register the application's policy with register_auth_config('cors', {...}), "
+            "or install Flask-CORS, django-cors-headers or Starlette's CORSMiddleware."
+        ),
+        "allow_all": origin == "*",
+        "supports_credentials": False,
+        "resources": None,
+        "python": {
+            "cors_origin": origin,
+            "same_origin_only_when_api_key": same_origin_only,
+            "headers_emitted": not same_origin_only,
+        },
+    })
+    return result

@@ -479,8 +479,8 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_auth_config` | List registered authentication configurations (scheme type, token expiry, secret present) |
-| `get_active_sessions` | List active user sessions from registered session backends |
-| `get_cors_config` | Show CORS configuration: allowed origins, methods, headers, credentials |
+| `get_active_sessions` | List active user sessions from registered session stores (per store: `active_count`, `sessions`, `error`; session IDs are hashed); `store_name` selects one store |
+| `get_cors_config` | Show the CORS policy in effect and where it was read from: `Flask-CORS`, `django-cors-headers`, Starlette's `CORSMiddleware`, a policy registered with `register_auth_config('cors', {...})`, or else the debug agent's own endpoints (`source: debug-agent`) |
 
 ### WebSocket Inspector
 | Tool | Description |

@@ -10,13 +10,14 @@ what the leader's key dump (rule K9) checks.
 
 from __future__ import annotations
 
+import json
 import math
 import types
 
 import pytest
 
 from debug_agent import inspectors  # noqa: F401 - registers the built-in tools
-from debug_agent.inspectors import pool_inspector
+from debug_agent.inspectors import pool_inspector, security_inspector
 from debug_agent.tool_registry import registry
 
 
@@ -257,3 +258,149 @@ def test_m8_pool_wait_stats_p95_is_the_nearest_rank():
     assert _percentile(samples, 0.95) == 95.0
     assert _percentile([1.0, 2.0, 3.0, 4.0], 0.95) == 4.0
     assert math.isnan(_percentile([], 0.95))
+
+
+# ---------- get_active_sessions ----------
+
+ACTIVE_SESSION_KEYS = ["total_sessions", "stores", "message"]
+ACTIVE_SESSION_STORE_KEYS = ["name", "active_count", "sessions", "error"]
+ACTIVE_SESSION_ENTRY_KEYS = ["session_id", "user", "created_at", "expires_at"]
+
+
+@pytest.fixture
+def clean_session_stores():
+    # Bound at import time: the module object the registered tool function reads its registries from
+    # (test_hardening_unit.py re-imports the package, which makes a lazy import a different module).
+    saved = dict(security_inspector._session_stores)
+    security_inspector._session_stores.clear()
+    try:
+        yield security_inspector
+    finally:
+        security_inspector._session_stores.clear()
+        security_inspector._session_stores.update(saved)
+
+
+def test_m8_active_sessions_default_args_nothing_registered(clean_session_stores):
+    result = registry.execute("get_active_sessions", {})
+    assert not _missing_keys(result, ACTIVE_SESSION_KEYS)
+    assert result["total_sessions"] == 0 and result["stores"] == [] and result["sessions"] == []
+    assert "register_session_store" in result["message"]
+
+
+def test_m8_active_sessions_lists_every_store_with_its_sessions(clean_session_stores):
+    def backend():
+        return [
+            {"session_id": "raw-session-1", "user": "alice", "created": 1700000000, "expires_at": "2026-12-14T10:00:00+00:00"},
+            {"id": "raw-session-2", "user": "bob", "created_at": "2026-12-01T08:30:00Z"},
+        ]
+
+    class Unsupported:
+        pass
+
+    clean_session_stores.register_session_store("web", backend)
+    clean_session_stores.register_session_store("mobile", Unsupported())
+
+    result = registry.execute("get_active_sessions", {})
+    assert not _missing_keys(result, ACTIVE_SESSION_KEYS)
+    assert result["message"] is None
+    assert result["total_sessions"] == 2  # the flat list stays
+    assert [s["session_id"] for s in result["sessions"]] == [s["session_id"] for s in result["stores"][0]["sessions"]]
+
+    web, mobile = result["stores"]
+    assert not _missing_keys(web, ACTIVE_SESSION_STORE_KEYS)
+    assert web["name"] == "web" and web["active_count"] == 2 and web["error"] is None
+    first, second = web["sessions"]
+    assert not _missing_keys(first, ACTIVE_SESSION_ENTRY_KEYS) and not _missing_keys(second, ACTIVE_SESSION_ENTRY_KEYS)
+    assert len(first["session_id"]) == 8 and all(c in "0123456789abcdef" for c in first["session_id"])  # hashed
+    assert "raw-session-1" not in json.dumps(result)
+    assert first["user"] == "alice" and first["created_at"] == "2023-11-14T22:13:20+00:00"
+    assert first["expires_at"] == "2026-12-14T10:00:00+00:00"
+    assert second["user"] == "bob" and second["created_at"] == "2026-12-01T08:30:00Z" and second["expires_at"] is None
+
+    assert mobile == {"name": "mobile", "active_count": None, "sessions": None, "error": "Unsupported session store interface"}
+
+
+def test_m8_active_sessions_store_name_selects_one_store(clean_session_stores):
+    clean_session_stores.register_session_store("a", lambda: [{"session_id": "s-1", "user": "u"}])
+    clean_session_stores.register_session_store("b", lambda: [])
+
+    only = registry.execute("get_active_sessions", {"store_name": "a"})
+    assert [store["name"] for store in only["stores"]] == ["a"] and only["total_sessions"] == 1
+
+    unknown = registry.execute("get_active_sessions", {"store_name": "no-such-store"})
+    assert not _missing_keys(unknown, ACTIVE_SESSION_KEYS)
+    assert unknown["stores"] == [] and unknown["total_sessions"] == 0
+    assert "no-such-store" in unknown["message"] and "register_session_store" in unknown["message"]
+
+    properties, required = _schema_params("get_active_sessions")
+    assert properties == {"store_name"} and required == set()
+
+
+# ---------- get_cors_config ----------
+
+CORS_KEYS = [
+    "detected", "source", "origins", "allow_all_origins", "methods", "headers",
+    "expose_headers", "allow_credentials", "max_age", "message",
+]
+
+
+@pytest.fixture
+def clean_cors(monkeypatch):
+    saved = dict(security_inspector._auth_configs)
+    security_inspector._auth_configs.clear()
+    monkeypatch.delenv("DEBUG_AGENT_CORS_ORIGIN", raising=False)
+    monkeypatch.delenv("DEBUG_AGENT_API_KEY", raising=False)
+    try:
+        yield security_inspector
+    finally:
+        security_inspector._auth_configs.clear()
+        security_inspector._auth_configs.update(saved)
+
+
+def test_m8_cors_config_default_args_describe_the_agent_policy(clean_cors):
+    result = registry.execute("get_cors_config", {})
+    assert not _missing_keys(result, CORS_KEYS)
+    assert result["detected"] is True and result["source"] == "debug-agent"
+    assert result["origins"] == ["*"] and result["allow_all_origins"] is True
+    assert result["methods"] == ["GET", "POST", "OPTIONS"]
+    assert result["headers"] == ["CONTENT-TYPE", "AUTHORIZATION", "X-API-KEY"]
+    assert result["allow_credentials"] is False and result["max_age"] is None
+    assert "register_auth_config" in result["message"]
+    # Keys the tool returned before M8 stay.
+    assert result["allow_all"] is True and result["supports_credentials"] is False and result["resources"] is None
+    assert not _missing_keys(result["python"], ["cors_origin", "same_origin_only_when_api_key", "headers_emitted"])
+
+
+def test_m8_cors_config_registered_policy(clean_cors):
+    clean_cors.register_auth_config("cors", {
+        "origins": ["https://app.example.com", "*"],
+        "methods": ["get", "post"],
+        "allow_headers": ["x-requested-with"],
+        "expose_headers": ["x-total"],
+        "supports_credentials": True,
+        "max_age": 600,
+    })
+
+    result = registry.execute("get_cors_config", {})
+    assert not _missing_keys(result, CORS_KEYS)
+    assert result["detected"] is True and result["source"] == "register_auth_config"
+    assert result["origins"] == ["https://app.example.com", "*"] and result["allow_all_origins"] is True
+    assert result["methods"] == ["GET", "POST"] and result["headers"] == ["X-REQUESTED-WITH"]
+    assert result["expose_headers"] == ["X-TOTAL"] and result["allow_credentials"] is True
+    assert result["max_age"] == 600 and result["message"] is None
+    assert result["supports_credentials"] is True and result["allow_all"] is None
+
+
+def test_m8_cors_config_agent_policy_with_an_origin_and_a_key(clean_cors, monkeypatch):
+    monkeypatch.setenv("DEBUG_AGENT_CORS_ORIGIN", "https://ops.example.com")
+    monkeypatch.setenv("DEBUG_AGENT_API_KEY", "secret")
+    result = registry.execute("get_cors_config", {})
+    assert result["origins"] == ["https://ops.example.com"] and result["allow_all_origins"] is False
+    assert result["python"] == {"cors_origin": "https://ops.example.com", "same_origin_only_when_api_key": False, "headers_emitted": True}
+
+    monkeypatch.delenv("DEBUG_AGENT_CORS_ORIGIN")
+    result = registry.execute("get_cors_config", {})
+    assert result["python"]["same_origin_only_when_api_key"] is True and result["python"]["headers_emitted"] is False
+
+    properties, required = _schema_params("get_cors_config")
+    assert properties == set() and required == set()
