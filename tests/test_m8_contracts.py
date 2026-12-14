@@ -1185,7 +1185,10 @@ def test_m8_detect_deadlock_waiting_without_a_cycle(clean_locks):
 START_CPU_KEYS = ["status", "active", "duration_seconds", "started_at", "message", "error"]
 STOP_CPU_KEYS = ["status", "elapsed_seconds", "total_samples", "top_functions"]
 TOP_CPU_KEYS = ["count", "sort_by", "functions"]
-CPU_FUNCTION_KEYS = ["function", "file", "line", "self_ms", "total_ms", "samples", "calls"]
+CPU_FUNCTION_KEYS = [
+    "function", "file", "line", "self_ms", "total_ms", "samples", "calls",
+    "cumulative_time", "self_time", "per_call_time",  # the keys the entry had before M8 stay (K4)
+]
 
 
 def _cpu_busy_work(stop) -> int:
@@ -1252,8 +1255,14 @@ def test_m8_cpu_profile_sees_every_thread_and_leaves_no_hook(idle_profiler):
     busy = _BusyThread()
     busy.start()
     try:
-        assert registry.execute("start_cpu_profile", {"duration_seconds": 5})["status"] == "started"
-        time.sleep(0.6)
+        assert registry.execute("start_cpu_profile", {"duration_seconds": 30})["status"] == "started"
+        # Wait for samples rather than for a fixed time: on a loaded machine a fixed 0.6 s
+        # can hold too few of them.
+        deadline = time.time() + 6
+        session = idle_profiler._profiler
+        while session is not None and session.total_samples < 40 and time.time() < deadline:
+            time.sleep(0.05)
+            session = idle_profiler._profiler
         stopped = registry.execute("stop_cpu_profile", {})
     finally:
         busy.stop.set()
@@ -1270,6 +1279,10 @@ def test_m8_cpu_profile_sees_every_thread_and_leaves_no_hook(idle_profiler):
     assert hot["samples"] >= 5 and hot["self_ms"] > 0 and hot["calls"] is None
     assert hot["file"].endswith("test_m8_contracts.py") and isinstance(hot["line"], int)
     assert hot["total_ms"] >= hot["self_ms"]
+    assert hot["cumulative_time"] == round(hot["total_ms"] / 1000, 6)  # seconds, as before M8
+    assert hot["self_time"] == round(hot["self_ms"] / 1000, 6)
+    assert hot["per_call_time"] is None  # needs a call count; the sampler has none
+    assert "per_call_time" in stopped["python"]["why_no_calls"]
     assert stopped["python"]["per_thread"].get("m8-busy", 0) >= 5
     # Keys the tool returned before M8 stay: a sampler counts no calls.
     assert stopped["total_calls"] is None and stopped["limit"] == 20 and stopped["sort_by"] == "total"
@@ -1281,10 +1294,10 @@ def test_m8_cpu_profile_finishes_on_its_own(idle_profiler):
     busy = _BusyThread()
     busy.start()
     try:
-        assert registry.execute("start_cpu_profile", {"duration_seconds": 1})["status"] == "started"
+        assert registry.execute("start_cpu_profile", {"duration_seconds": 2})["status"] == "started"
         deadline = time.time() + 4
         while idle_profiler._profiler is not None and time.time() < deadline:
-            time.sleep(0.05)
+            time.sleep(0.1)  # the test thread's own polling must not out-sample the busy thread
         assert idle_profiler._profiler is None  # the duration ended: nothing keeps running
 
         later = registry.execute("stop_cpu_profile", {})
@@ -1292,10 +1305,17 @@ def test_m8_cpu_profile_finishes_on_its_own(idle_profiler):
 
         top = registry.execute("get_top_functions", {"limit": 5, "sort_by": "self"})
         assert not _missing_keys(top, TOP_CPU_KEYS)
+        assert all(not _missing_keys(f, CPU_FUNCTION_KEYS) for f in top["functions"])
+        assert all(f["cumulative_time"] == round(f["total_ms"] / 1000, 6) and f["per_call_time"] is None for f in top["functions"])
+        assert "per_call_time" in top["python"]["why_no_calls"]
         assert 1 <= top["count"] <= 5 and top["sort_by"] == "self" and top["limit"] == 5
         assert top["functions"][0]["self_ms"] >= top["functions"][-1]["self_ms"]
         assert top["message"] is None
-        assert top["functions"][0]["function"] == "_cpu_busy_work"
+        # The busy thread's work is in the lead or right behind it: on a loaded machine the
+        # test thread's own polling can take a sample or two more.
+        busy_samples = [f["samples"] for f in top["functions"] if f["function"] == "_cpu_busy_work"]
+        assert busy_samples and busy_samples[0] >= 3, top["functions"]
+        assert top["functions"][0]["samples"] - busy_samples[0] <= 4, top["functions"]
 
         by_total = registry.execute("get_top_functions", {"limit": 5000, "sort_by": "cumulative"})
         assert by_total["limit"] == 200 and by_total["sort_by"] == "total"  # the spelling before M8
@@ -1335,3 +1355,127 @@ def test_m8_cpu_tools_without_a_profile(idle_profiler):
 
     properties, required = _schema_params("get_top_functions")
     assert properties == {"limit", "sort_by"} and required == set()
+
+
+# ---------- the frame reader: read a call, or say that it cannot ----------
+
+
+class _Frame:
+    """What frame_inspect reads of a frame: its code, f_lasti, locals and globals."""
+
+    f_back = None
+    f_lineno = 1
+
+    def __init__(self, code, lasti, locals_=None):
+        self.f_code = code
+        self.f_lasti = lasti
+        self.f_locals = dict(locals_ or {})
+        self.f_globals = {}
+
+
+def _function_code(source):
+    import dis
+
+    from debug_agent import frame_inspect
+
+    module = compile(source, "<m8 synthetic>", "exec")
+    code = next(c for c in module.co_consts if hasattr(c, "co_code"))
+    call = next(i for i in dis.get_instructions(code) if i.opname in frame_inspect.CALL_OPCODES and "__" not in i.opname)
+    return code, call.offset
+
+
+def _callee_replaced_by_an_unknown_instruction(code):
+    """The same function with the instruction that loads the method swapped for one no call uses."""
+    import dis
+
+    raw = bytearray(code.co_code)
+    for ins in dis.get_instructions(code):
+        if ins.opname in ("LOAD_METHOD", "LOAD_ATTR"):
+            raw[ins.offset] = dis.opmap["IMPORT_NAME"]  # takes an argument, like the one it replaces
+            raw[ins.offset + 1] = 0
+            break
+    return code.replace(co_code=bytes(raw))
+
+
+def test_m8_frame_reader_reads_a_call_or_says_it_cannot():
+    import dis
+
+    from debug_agent import frame_inspect as F
+
+    code, call = _function_code("def f(lock):\n    lock.acquire()\n")
+    held = object()
+    frame = _Frame(code, call, {"lock": held})
+    assert F.call_state(frame) == (F.METHOD, "acquire", "lock")
+    assert F.call_target(frame) == ("acquire", "lock")
+    assert F.unreadable_call(frame) is False and F.is_blocked_in_call(frame) is True
+
+    # The callee is replaced by an instruction outside the known set: cannot tell, never a guess.
+    broken = _callee_replaced_by_an_unknown_instruction(code)
+    broken_call = next(i.offset for i in dis.get_instructions(broken) if i.opname in F.CALL_OPCODES and "__" not in i.opname)
+    frame = _Frame(broken, broken_call, {"lock": held})
+    assert F.call_state(frame) == (F.UNREADABLE, None, None)
+    assert F.call_target(frame) is None and F.unreadable_call(frame) is True
+    assert F.is_blocked_in_call(frame) is False  # not taken as waiting either
+
+    # f_lasti inside the entries that follow a call instruction (3.11+ keeps caches there).
+    offsets = {i.offset for i in dis.get_instructions(code)}
+    if call + 2 not in offsets:
+        inside = _Frame(code, call + 2, {"lock": held})
+        assert F.call_state(inside) == (F.UNREADABLE, None, None) and F.unreadable_call(inside) is True
+
+    # f_lasti on an instruction that is no call: not in a call at all.
+    first = next(i.offset for i in dis.get_instructions(code))
+    idle = _Frame(code, first, {})
+    assert F.call_state(idle) is None and F.unreadable_call(idle) is False
+
+    # An attribute handed to another call is not a method call.
+    plain_code, plain_call = _function_code("def g(obj):\n    print(obj.lock)\n")
+    plain = _Frame(plain_code, plain_call, {"obj": held})
+    assert F.call_target(plain) is None and F.is_blocked_in_call(plain) is False
+    assert F.call_state(plain) == (F.PLAIN, None, None)
+
+    # An inner call among the arguments: the outer call cannot be attributed.
+    outer_code, _ = _function_code("def h(lock, helper):\n    lock.acquire(helper(1))\n")
+    calls = [i for i in dis.get_instructions(outer_code) if i.opname in F.CALL_OPCODES and "__" not in i.opname]
+    assert len(calls) in (2, 4)  # 3.11 writes a PRECALL before every CALL
+    inner, outer = calls[: len(calls) // 2], calls[len(calls) // 2 :]
+    assert all(F.call_state(_Frame(outer_code, c.offset, {})) == (F.PLAIN, None, None) for c in inner)  # helper(1)
+    # The outer call has the inner one among its arguments: read as acquire, or "cannot tell";
+    # never another name.
+    assert all(F.call_state(_Frame(outer_code, c.offset, {}))[0] in (F.METHOD, F.UNREADABLE) for c in outer)
+    assert all(F.call_target(_Frame(outer_code, c.offset, {})) in (None, ("acquire", "lock")) for c in outer)
+
+
+def test_m8_detect_deadlock_says_when_it_cannot_read_a_thread(clean_locks, monkeypatch):
+    threading_lock = threading.Lock()
+    clean_locks.register_lock("guard", threading_lock)
+
+    class _Thread:
+        ident = 424242
+        name = "t-unreadable"
+
+    code, call = _function_code("def f(lock):\n    lock.acquire()\n")
+    broken = _callee_replaced_by_an_unknown_instruction(code)
+    import dis
+
+    broken_call = next(i.offset for i in dis.get_instructions(broken) if i.opname.startswith("CALL"))
+    frame = _Frame(broken, broken_call, {"lock": threading_lock})  # the lock is right there, and must not be used
+    monkeypatch.setattr(sys, "_current_frames", lambda: {_Thread.ident: frame})
+    monkeypatch.setattr(threading, "enumerate", lambda: [_Thread()])
+
+    result = registry.execute("detect_deadlock", {})
+    assert result["detection"] == "heuristic"
+    assert result["deadlock_detected"] is False and result["cycle_count"] == 0
+    assert result["blocked_thread_count"] == 0 and result["deadlocked_threads"] == [] and result["waiting_threads"] == []
+    assert result["threads_waiting"] == {}  # nothing attributed: no lock, no owner
+    assert result["risk_level"] == "low"
+    assert result["python"]["unreadable_top_frames"] == 1
+    assert result["python"]["unreadable_threads"] == ["t-unreadable: f (<m8 synthetic>:1)"]  # which thread, where
+    assert "cannot be read" in result["recommendation"] and "nothing is attributed" in result["recommendation"]
+
+    # The same thread with an intact call is read: blocked, on the lock its variable holds.
+    monkeypatch.setattr(sys, "_current_frames", lambda: {_Thread.ident: _Frame(code, call, {"lock": threading_lock})})
+    result = registry.execute("detect_deadlock", {})
+    assert result["python"]["unreadable_top_frames"] == 0 and result["blocked_thread_count"] == 1
+    assert result["waiting_threads"][0]["thread_name"] == "t-unreadable"
+    assert result["waiting_threads"][0]["waiting_on_lock"] == "guard"

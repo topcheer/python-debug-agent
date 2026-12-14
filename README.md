@@ -384,7 +384,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_lock_contention` | Threading lock contention stats (wait time, hold time, acquisition count) |
-| `detect_deadlock` | Find threads deadlocked on registered locks (heuristic wait graph built from every thread's stack and the lock ownership recorded with `record_lock_acquire`): `detection`, `blocked_thread_count`, `deadlocked_threads` (name, the lock it waits for, its owner, stack trace), `waiting_threads`, `cycle_count`, `risk_level` and a `recommendation`; a thread blocked in `Lock.acquire`, `RLock.acquire` or `with lock:` is seen from its bytecode, one inside a wrapper named `acquire` from its frame |
+| `detect_deadlock` | Find threads deadlocked on registered locks (heuristic wait graph built from every thread's stack and the lock ownership recorded with `record_lock_acquire`): `detection`, `blocked_thread_count`, `deadlocked_threads` (name, the lock it waits for, its owner, stack trace), `waiting_threads`, `cycle_count`, `risk_level` and a `recommendation`; a thread blocked in `Lock.acquire`, `RLock.acquire` or `with lock:` is seen from its bytecode, one inside a wrapper named `acquire` from its frame; a thread standing in a call whose callee cannot be read from the bytecode is counted under `python.unreadable_top_frames`, named under `python.unreadable_threads`, and attributed to no lock and no owner |
 | `get_thread_locks` | List all registered locks with state (locked/unlocked, owner, wait count) |
 
 ### Database Migration Inspector
@@ -425,7 +425,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `start_cpu_profile` | Start a sampling CPU profile of every thread and return at once; the profile runs in the background for `duration_seconds` (default 10, 1 to 120) or until `stop_cpu_profile`; `status` is `started` or `already_running` (backend `thread-sampler`: one `sys._current_frames()` sample every 20 ms, no hook on any thread) |
-| `stop_cpu_profile` | Stop the running CPU profile, or read the last finished one (`stopped`, `completed`, `not_running`): `elapsed_seconds`, `total_samples` and the top 20 functions by inclusive time (`function`, `file`, `line`, `self_ms`, `total_ms`, `samples`; `calls` is null, a sampler counts no calls); threads that wait (sleep, a lock, a queue, a read) are not counted as CPU samples and are listed under `python.idle_samples_per_thread` |
+| `stop_cpu_profile` | Stop the running CPU profile, or read the last finished one (`stopped`, `completed`, `not_running`): `elapsed_seconds`, `total_samples` and the top 20 functions by inclusive time (`function`, `file`, `line`, `self_ms`, `total_ms`, `samples`, plus `cumulative_time` and `self_time`, the same two times in seconds; `calls`, `per_call_time` and `total_calls` are null because a sampler counts samples, not calls); threads that wait (sleep, a lock, a queue, a read) are not counted as CPU samples and are listed under `python.idle_samples_per_thread` |
 | `get_top_functions` | Top functions of the last CPU profile, `limit` (default 20, 1 to 200) and `sort_by` (`total`, `self` or `samples`) |
 
 ### Memory Leak Detector Inspector

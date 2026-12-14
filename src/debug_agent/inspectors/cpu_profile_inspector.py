@@ -82,6 +82,10 @@ class _Profile:
                 "total_ms": round(total_samples * interval_ms, 3),
                 "samples": self_samples,
                 "calls": None,  # a sampler counts samples, not calls
+                # The three keys the entry had before M8 stay, in seconds as they were.
+                "cumulative_time": round(total_samples * interval_ms / 1000.0, 6),  # = total_ms
+                "self_time": round(self_samples * interval_ms / 1000.0, 6),  # = self_ms
+                "per_call_time": None,  # needs a call count, and the sampler has none
             })
         return out
 
@@ -193,7 +197,14 @@ def _python_detail(profile: _Profile) -> dict[str, Any]:
         "idle_samples_per_thread": dict(sorted(profile.idle_per_thread.items())),
         "sampling_interval_ms": round(profile.interval_seconds * 1000.0, 3),
         "stack_frames_per_sample": STACK_FRAMES_PER_SAMPLE,
+        "why_no_calls": _WHY_NO_CALLS,
     }
+
+
+_WHY_NO_CALLS = (
+    "a sampler counts samples, not calls: calls, per_call_time and total_calls are null; "
+    "cumulative_time and self_time are total_ms and self_ms in seconds"
+)
 
 
 def _profile_answer(status: str, profile: _Profile) -> dict[str, Any]:
@@ -296,7 +307,8 @@ def _top_functions(limit: int, sort_by: str | None) -> dict[str, Any]:
             "message": "No profile data available. Run start_cpu_profile, then stop_cpu_profile first.",
         }
     functions = profile.top(n, applied)
-    return {"count": len(functions), "sort_by": applied, "functions": functions, "limit": n, "message": None}
+    return {"count": len(functions), "sort_by": applied, "functions": functions, "limit": n, "message": None,
+            "python": {"why_no_calls": _WHY_NO_CALLS}}
 
 
 # ─── Tools ────────────────────────────────────────────────────────────────────
