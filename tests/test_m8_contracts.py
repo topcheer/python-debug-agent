@@ -1043,3 +1043,125 @@ def test_m8_gc_stats_counts_collections_per_generation():
     assert after["generation_counts"] == {f"gen{i}": s["collections"] for i, s in enumerate(gc.get_stats())}
     assert not _missing_keys(after["python"], ["generations", "thresholds", "debug_flags"])
     assert after["python"]["thresholds"] == {"gen0": gc.get_threshold()[0], "gen1": gc.get_threshold()[1], "gen2": gc.get_threshold()[2]}
+
+
+# ---------- detect_deadlock (rework) ----------
+
+DEADLOCK_KEYS = [
+    "deadlock_detected", "detection", "blocked_thread_count", "deadlocked_threads", "waiting_threads",
+    "cycle_count", "risk_level", "recommendation",
+]
+DEADLOCK_THREAD_KEYS = ["name", "state", "waiting_on_lock", "lock_owner", "stack_trace"]
+DEADLOCK_WAITING_KEYS = ["thread_id", "thread_name", "waiting_on_lock", "lock_owner", "wait_ms"]
+
+
+@pytest.fixture
+def clean_locks():
+    saved_locks, saved_meta = dict(locks_inspector._registered_locks), dict(locks_inspector._lock_meta)
+    locks_inspector._registered_locks.clear()
+    locks_inspector._lock_meta.clear()
+    try:
+        yield locks_inspector
+    finally:
+        locks_inspector._registered_locks.clear()
+        locks_inspector._registered_locks.update(saved_locks)
+        locks_inspector._lock_meta.clear()
+        locks_inspector._lock_meta.update(saved_meta)
+
+
+def test_m8_detect_deadlock_nothing_registered(clean_locks):
+    result = registry.execute("detect_deadlock", {})
+    assert not _missing_keys(result, DEADLOCK_KEYS)
+    assert result["deadlock_detected"] is False and result["detection"] == "unavailable"
+    assert result["blocked_thread_count"] == 0 and result["deadlocked_threads"] == [] and result["waiting_threads"] == []
+    assert result["cycle_count"] == 0 and result["risk_level"] == "none"
+    assert "register_lock" in result["recommendation"]
+    assert result["cycles"] == [] and result["threads_waiting"] == {} and result["lock_ownership"] == {}  # keys from before
+
+
+def test_m8_detect_deadlock_finds_a_real_cycle(clean_locks):
+    import threading
+    import time
+
+    lock_a, lock_b = threading.Lock(), threading.Lock()
+    clean_locks.register_lock("orders", lock_a)
+    clean_locks.register_lock("stock", lock_b)
+    both_held = threading.Barrier(3)  # both workers and the test thread
+
+    def worker(name, held, wanted):
+        with held:
+            clean_locks.record_lock_acquire(held, owner=name)
+            both_held.wait(timeout=5)
+            wanted.acquire(timeout=2)  # a real circular wait, for up to 2 seconds
+            if wanted.acquire(False):
+                wanted.release()
+
+    threads = [threading.Thread(target=worker, args=("t-orders", lock_a, lock_b), name="t-orders", daemon=True)]
+    threads.append(threading.Thread(target=worker, args=("t-stock", lock_b, lock_a), name="t-stock", daemon=True))
+    for t in threads:
+        t.start()
+    both_held.wait(timeout=5)
+    time.sleep(0.1)  # let both threads reach the second acquire
+    try:
+        result = registry.execute("detect_deadlock", {})
+    finally:
+        for t in threads:
+            t.join(timeout=4)
+
+    assert not _missing_keys(result, DEADLOCK_KEYS)
+    assert result["deadlock_detected"] is True and result["detection"] == "heuristic"
+    assert result["cycle_count"] >= 1 and result["risk_level"] == "high"
+    assert result["cycles"] and any("CYCLE DETECTED" in line for cycle in result["cycles"] for line in cycle)  # key from before
+    assert result["blocked_thread_count"] == 2
+    assert result["threads_waiting"] and result["lock_ownership"]  # keys from before
+
+    deadlocked = {entry["name"]: entry for entry in result["deadlocked_threads"]}
+    assert sorted(deadlocked) == ["t-orders", "t-stock"]
+    for name, entry in deadlocked.items():
+        assert not _missing_keys(entry, DEADLOCK_THREAD_KEYS)
+        assert entry["state"] == "waiting" and 1 <= len(entry["stack_trace"]) <= 20
+        assert entry["waiting_on_lock"] in ("orders", "stock") and entry["waiting_on_lock"] != entry["lock_owner"]
+        assert entry["lock_owner"] in ("t-orders", "t-stock") and entry["lock_owner"] != name
+    assert deadlocked["t-orders"]["waiting_on_lock"] == "stock" and deadlocked["t-orders"]["lock_owner"] == "t-stock"
+
+    waiting = {entry["thread_name"]: entry for entry in result["waiting_threads"]}
+    assert sorted(waiting) == ["t-orders", "t-stock"]
+    for entry in waiting.values():
+        assert not _missing_keys(entry, DEADLOCK_WAITING_KEYS)
+        assert isinstance(entry["thread_id"], int) and entry["wait_ms"] is None  # Python measures no wait time
+    assert "cycle" in result["recommendation"].lower() or "circular" in result["recommendation"].lower()
+
+
+def test_m8_detect_deadlock_waiting_without_a_cycle(clean_locks):
+    import threading
+    import time
+
+    guard = threading.Lock()  # the C implementation: the frame scan reads the call from the bytecode
+    clean_locks.register_lock("guard", guard)
+    guard.acquire()  # held by the test thread for real
+    clean_locks.record_lock_acquire(guard, owner="MainThread")
+
+    def waiter():
+        with guard:  # blocked in the __enter__ of the with statement
+            pass
+
+    thread = threading.Thread(target=waiter, name="t-waiter", daemon=True)
+    thread.start()
+    time.sleep(0.15)
+    try:
+        result = registry.execute("detect_deadlock", {})
+    finally:
+        guard.release()
+        thread.join(timeout=6)
+
+    assert result["deadlock_detected"] is False and result["cycle_count"] == 0
+    assert result["detection"] == "heuristic" and result["risk_level"] == "elevated"
+    assert result["deadlocked_threads"] == []
+    assert [entry["thread_name"] for entry in result["waiting_threads"]] == ["t-waiter"]
+    assert result["waiting_threads"][0]["waiting_on_lock"] == "guard"
+    assert result["waiting_threads"][0]["lock_owner"] == "MainThread"
+    assert result["blocked_thread_count"] == 1
+    assert result["recommendation"]
+
+    properties, required = _schema_params("detect_deadlock")
+    assert properties == set() and required == set()

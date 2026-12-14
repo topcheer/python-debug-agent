@@ -384,7 +384,7 @@ Gauges are measured at the sample time; `per_interval` values describe the inter
 | Tool | Description |
 |------|-------------|
 | `get_lock_contention` | Threading lock contention stats (wait time, hold time, acquisition count) |
-| `detect_deadlock` | Analyze all threads for deadlock patterns (circular wait detection) |
+| `detect_deadlock` | Find threads deadlocked on registered locks (heuristic wait graph built from every thread's stack and the lock ownership recorded with `record_lock_acquire`): `detection`, `blocked_thread_count`, `deadlocked_threads` (name, the lock it waits for, its owner, stack trace), `waiting_threads`, `cycle_count`, `risk_level` and a `recommendation`; a thread blocked in `Lock.acquire`, `RLock.acquire` or `with lock:` is seen from its bytecode, one inside a wrapper named `acquire` from its frame |
 | `get_thread_locks` | List all registered locks with state (locked/unlocked, owner, wait count) |
 
 ### Database Migration Inspector
