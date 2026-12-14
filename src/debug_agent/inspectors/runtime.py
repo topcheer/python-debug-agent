@@ -92,15 +92,30 @@ def trigger_gc() -> dict:
     }
 
 
-@debug_tool("get_thread_summary", "Get thread state overview: count, names, daemon status")
+THREAD_SUMMARY_LIMIT = 100  # entries of `threads`; the rest is counted in threads_truncated
+
+
+@debug_tool("get_thread_summary", "The threads of the process: how many, daemon or not, and the name and id of each (at most 100)")
 def get_thread_summary() -> dict:
-    threads = threading.enumerate()
+    threads = list(threading.enumerate())
+    shown = threads[:THREAD_SUMMARY_LIMIT]
     return {
         "total_threads": len(threads),
         "threads": [
-            {"name": t.name, "ident": t.ident, "daemon": t.daemon, "alive": t.is_alive()}
-            for t in threads
+            {
+                "name": t.name,
+                "ident": t.ident,  # the key the tool had before M8
+                "id": t.ident,
+                "state": None,  # Python keeps no runnable / waiting state per thread
+                "daemon": t.daemon,
+                "alive": t.is_alive(),  # the key the tool had before M8
+            }
+            for t in shown
         ],
+        "threads_truncated": len(threads) - len(shown),
+        "thread_states": None,  # no state per thread, so nothing to count
+        "daemon_threads": sum(1 for t in threads if t.daemon),
+        "peak_threads": None,  # the runtime reports no peak
     }
 
 

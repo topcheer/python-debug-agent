@@ -193,7 +193,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 | `get_gc_stats` | gc.get_stats() generation details |
 | `get_memory_summary` | Get process memory usage: RSS, VMS, and Python heap info |
 | `trigger_gc` | Force garbage collection *(mutating: hidden unless `DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true`)* |
-| `get_thread_summary` | Thread state distribution |
+| `get_thread_summary` | The threads of the process: `total_threads`, `daemon_threads`, and up to 100 entries with `name`, `id` and `daemon` (`state`, `thread_states` and `peak_threads` are null: Python reports none) |
 | `get_thread_dump` | Get stack traces for all threads |
 | `get_runtime_info` | Get Python runtime info: version, platform, uptime |
 | `get_memory_allocations` | Get top memory allocations using tracemalloc (if enabled) |

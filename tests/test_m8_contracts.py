@@ -856,3 +856,49 @@ def test_m8_routes_framework_filter(route_apps):
 
     properties, required = _schema_params("get_routes")
     assert properties == {"framework"} and required == set()
+
+
+# ---------- get_thread_summary ----------
+
+THREAD_SUMMARY_KEYS = ["total_threads", "threads", "threads_truncated", "thread_states", "daemon_threads", "peak_threads"]
+THREAD_ENTRY_KEYS = ["name", "id", "state", "daemon"]
+
+
+def test_m8_thread_summary_answers_every_common_key():
+    result = registry.execute("get_thread_summary", {})
+    assert not _missing_keys(result, THREAD_SUMMARY_KEYS)
+    assert result["total_threads"] >= 1 and result["total_threads"] == len(result["threads"])
+    assert result["threads_truncated"] == 0
+    assert result["thread_states"] is None  # Python has no thread state
+    assert result["peak_threads"] is None  # the runtime reports no peak
+    assert isinstance(result["daemon_threads"], int) and result["daemon_threads"] >= 0
+    for thread in result["threads"]:
+        assert not _missing_keys(thread, THREAD_ENTRY_KEYS)
+        assert isinstance(thread["name"], str) and isinstance(thread["id"], int)
+        assert thread["state"] is None and isinstance(thread["daemon"], bool)
+        assert thread["alive"] is True and thread["ident"] == thread["id"]  # the keys the tool had before M8
+    main = next(t for t in result["threads"] if t["name"] == "MainThread")
+    assert main["daemon"] is False
+
+
+def test_m8_thread_summary_lists_at_most_100_threads(monkeypatch):
+    from debug_agent.inspectors import runtime as runtime_inspector
+
+    class _Thread:
+        def __init__(self, i):
+            self.name, self.ident, self.daemon = f"t-{i:03d}", 1000 + i, bool(i % 2)
+
+        def is_alive(self):
+            return True
+
+    fake = [_Thread(i) for i in range(130)]
+    monkeypatch.setattr(runtime_inspector.threading, "enumerate", lambda: list(fake))
+
+    result = registry.execute("get_thread_summary", {})
+    assert result["total_threads"] == 130 and len(result["threads"]) == 100
+    assert result["threads_truncated"] == 30
+    assert result["daemon_threads"] == 65
+    assert [t["name"] for t in result["threads"]] == [f"t-{i:03d}" for i in range(100)]
+
+    properties, required = _schema_params("get_thread_summary")
+    assert properties == set() and required == set()
