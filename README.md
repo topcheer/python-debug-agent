@@ -6,7 +6,7 @@
 ![Python](https://img.shields.io/badge/Python-3.9%2B-3776AB)
 ![PyPI](https://img.shields.io/badge/PyPI-debug--agent--py-3776AB)
 
-An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, outbound HTTP client defaults, DNS, metric history and trends, and more — **119 diagnostic tools across 41 inspectors**.
+An AI-powered runtime debugging agent that embeds directly into your Python web application. Add one dependency, configure an LLM key, and chat with your live app at `/agent` to inspect memory, threads, GC, modules, database connections, Redis, Django models/URLs, Celery tasks, Flask extensions, Jinja2 templates, signals, routes, HTTP requests, outbound HTTP client defaults, DNS, metric history and trends, and more — **120 diagnostic tools across 42 inspectors**.
 
 ## Version Support
 
