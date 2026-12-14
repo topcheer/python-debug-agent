@@ -48,5 +48,13 @@ jobs:
       - name: Run tests
         run: python -m pytest -q
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run page behavior tests
+        run: sh page-tests/run.sh
+
       - name: Build check
         run: pip install build && python -m build --sdist --wheel

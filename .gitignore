@@ -9,4 +9,5 @@ build/
 demo-recordings/
 dist/
 node_modules/
+page-tests/page.html
 venv/

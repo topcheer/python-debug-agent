@@ -36,9 +36,12 @@ import hmac
 import json
 import logging
 import queue
+import select
+import socket
+import ssl
 import threading
 import time
-from typing import Any, AsyncIterator, Callable, Generator, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Awaitable, Callable, Generator, Mapping, Optional, Sequence
 
 from debug_agent.client_ip import (
     IPNetwork,
@@ -46,7 +49,12 @@ from debug_agent.client_ip import (
     resolve_client_ip,
 )
 from debug_agent.config import AgentConfig
-from debug_agent.engine import ChatCallback, DebugEngine
+from debug_agent.engine import (
+    ChatCallback,
+    DebugEngine,
+    reset_request_cancel_event,
+    set_request_cancel_event,
+)
 from debug_agent.runtime_switch import is_enabled, set_enabled  # noqa: F401 - set_enabled re-exported
 from debug_agent.web.chat_page import render as render_chat_page
 
@@ -58,6 +66,10 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 # Bound memory: the per-IP table is reset once an attacker sprays this many sources.
 RATE_LIMIT_TABLE_CAP = 10000
 _READ_CHUNK_BYTES = 65536
+# SSE comment heartbeat interval while generating (C1.5).
+HEARTBEAT_INTERVAL_SECONDS = 15.0
+# Cadence for polling client disconnect while waiting on a silent model or tool (C1.4).
+_DISCONNECT_POLL_INTERVAL_SECONDS = 0.05
 
 
 class HttpError(Exception):
@@ -271,15 +283,87 @@ class RequestGuard:
         return parse_json_object(await read_limited_async(chunks, max_bytes))
 
 
+def _extract_wsgi_socket(environ: Mapping[str, Any]) -> Optional[socket.socket]:
+    """Return the underlying client socket from a WSGI environ, if exposed."""
+    for key in ("werkzeug.socket", "gunicorn.socket"):
+        sock = environ.get(key)
+        if isinstance(sock, socket.socket):
+            return sock
+    raw_input = environ.get("wsgi.input")
+    for attr in ("_sock", "raw"):
+        obj = getattr(raw_input, attr, None)
+        if isinstance(obj, socket.socket):
+            return obj
+        if obj is not None:
+            inner = getattr(obj, "_sock", None)
+            if isinstance(inner, socket.socket):
+                return inner
+    return None
+
+
+def _is_socket_disconnected(sock: socket.socket) -> bool:
+    """Non-blocking check for whether the peer has closed a plain TCP socket (C1.4)."""
+    if isinstance(sock, ssl.SSLSocket):
+        return False
+    try:
+        if sock.fileno() < 0:
+            return True
+        readable, _, exceptional = select.select([sock], [], [sock], 0)
+        if exceptional:
+            return True
+        if readable:
+            # Peek 1 byte without consuming; b"" signals EOF (peer closed).
+            return sock.recv(1, socket.MSG_PEEK) == b""
+    except (BlockingIOError, InterruptedError, ValueError):
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _wsgi_disconnect_checker(environ: Mapping[str, Any]) -> Optional[Callable[[], bool]]:
+    """Build a synchronous disconnect poller for WSGI servers (Flask/Werkzeug, Gunicorn, Django)."""
+    sock = _extract_wsgi_socket(environ)
+    if sock is None:
+        return None
+    return lambda: _is_socket_disconnected(sock)
+
+
+def _asgi_disconnect_checker(request: Any) -> Optional[Callable[[], Awaitable[bool]]]:
+    """Build an async disconnect poller for Starlette/FastAPI requests (C1.4).
+
+    For ASGI < 2.4, Starlette's StreamingResponse runs its own concurrent
+    ``listen_for_disconnect(receive)`` task that cancels ``astream()`` on
+    ``http.disconnect`` (hitting ``astream()``'s ``finally`` immediately); polling
+    ``request.is_disconnected()`` there would race on ``receive()``. For ASGI >= 2.4
+    Starlette omits that listener, so polling ``request.is_disconnected()`` catches
+    silent disconnects directly.
+    """
+    scope = getattr(request, "scope", None) or {}
+    raw_ver = str((scope.get("asgi") or {}).get("spec_version", "2.0"))
+    try:
+        version = tuple(int(part) for part in raw_ver.split("."))
+    except ValueError:
+        version = (2, 0)
+    if version >= (2, 4):
+        return request.is_disconnected
+    return None
+
+
 def start_engine_thread(engine: DebugEngine, message: str, session_id: str, cb: "StreamingSseCallback"):
     """Run the engine on a worker thread, streaming into ``cb``'s queue."""
 
     def run_engine():
+        token = set_request_cancel_event(cb.cancel_event)
         try:
             engine.chat(message, session_id, cb)
         except Exception as e:  # noqa: BLE001 - surfaced to the client as an SSE error event
-            _logger.error("Engine error: %s", e)
-            cb.on_error(str(e))
+            if not cb.cancel_event.is_set():
+                _logger.error("Engine error: %s", e)
+                cb.on_error(str(e))
+        finally:
+            reset_request_cancel_event(token)
+            cb.finish()
 
     threading.Thread(target=run_engine, daemon=True).start()
 
@@ -296,61 +380,161 @@ CORS_HEADERS = cors_headers(AgentConfig())
 class StreamingSseCallback(ChatCallback):
     """Bridges engine callbacks to a thread-safe queue for real-time SSE streaming.
 
-    Unlike the old SseCallback that buffered all events, this pushes each event
-    to a queue immediately, allowing the SSE generator to yield in real-time.
+    Owns one per-request ``cancel_event`` (C1.4), emits ``: ping`` SSE comment
+    heartbeats every ``HEARTBEAT_INTERVAL_SECONDS`` while generating (C1.5), and
+    sets ``cancel_event`` on generator close/abort, failed writes, or disconnect
+    polling.
     """
 
     _SENTINEL = object()
 
-    def __init__(self):
+    def __init__(
+        self,
+        cancel_event: Optional[threading.Event] = None,
+        heartbeat_interval: Optional[float] = None,
+    ):
         self._queue: queue.Queue = queue.Queue()
+        self.cancel_event: threading.Event = cancel_event if cancel_event is not None else threading.Event()
+        self._heartbeat_interval = heartbeat_interval
+        self._finish_lock = threading.Lock()
+        self._finished = False
+
+    def cancel(self) -> None:
+        """Mark the request cancelled and wake any blocked SSE stream reader."""
+        self.cancel_event.set()
+        self.finish()
+
+    def finish(self) -> None:
+        """Idempotently enqueue the end-of-stream sentinel."""
+        with self._finish_lock:
+            if self._finished:
+                return
+            self._finished = True
+        self._queue.put(self._SENTINEL)
 
     def on_content(self, chunk: str):
+        if self.cancel_event.is_set():
+            return
         self._queue.put(("content", json.dumps(chunk)))
 
     def on_tool_start(self, tool_name: str, args: str):
+        if self.cancel_event.is_set():
+            return
         self._queue.put(("tool_start", tool_name))
 
     def on_tool_result(self, tool_name: str, result: str):
+        if self.cancel_event.is_set():
+            return
         self._queue.put(("tool_result", f"{tool_name}: {result}"))
 
     def on_complete(self):
-        self._queue.put(("done", ""))
-        self._queue.put(self._SENTINEL)
+        if not self.cancel_event.is_set():
+            self._queue.put(("done", ""))
+        self.finish()
 
     def on_error(self, message: str):
-        self._queue.put(("error", message))
-        self._queue.put(self._SENTINEL)
+        if not self.cancel_event.is_set():
+            self._queue.put(("error", message))
+        self.finish()
 
     def on_context_compressed(self, original_tokens: int, compressed_tokens: int, removed_rounds: int):
+        if self.cancel_event.is_set():
+            return
         info = json.dumps({"originalTokens": original_tokens, "compressedTokens": compressed_tokens, "removedRounds": removed_rounds})
         self._queue.put(("context_compressed", info))
 
-    def stream(self) -> Generator[str, None, None]:
-        """Generator that yields SSE lines in real-time as events arrive."""
-        while True:
-            item = self._queue.get(timeout=300)  # 5-min timeout
-            if item is self._SENTINEL:
-                break
-            event_type, data = item
-            yield f"event: {event_type}\ndata: {data}\n\n"
+    def _effective_heartbeat(self) -> float:
+        interval = self._heartbeat_interval if self._heartbeat_interval is not None else HEARTBEAT_INTERVAL_SECONDS
+        return float(interval)
 
-    async def astream(self) -> AsyncIterator[str]:
-        """Async generator for ASGI mounts (FastAPI/Starlette) that never blocks the event loop."""
+    def stream(
+        self,
+        is_disconnected: Optional[Callable[[], bool]] = None,
+    ) -> Generator[str, None, None]:
+        """Generator that yields SSE lines in real-time, with 15s heartbeats and disconnect detection."""
+        heartbeat = self._effective_heartbeat()
+        now = time.monotonic()
+        deadline = now + 300.0
+        next_heartbeat = now + heartbeat if heartbeat > 0 else float("inf")
+        completed = False
+        try:
+            while True:
+                if self.cancel_event.is_set():
+                    break
+                if is_disconnected is not None and is_disconnected():
+                    self.cancel()
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    raise queue.Empty()
+                if now >= next_heartbeat:
+                    next_heartbeat = now + heartbeat
+                    yield ": ping\n\n"
+                    continue
+                wait = min(deadline - now, next_heartbeat - now)
+                if is_disconnected is not None:
+                    wait = min(wait, _DISCONNECT_POLL_INTERVAL_SECONDS)
+                try:
+                    item = self._queue.get(timeout=max(0.001, wait))
+                except queue.Empty:
+                    continue
+                if item is self._SENTINEL:
+                    completed = not self.cancel_event.is_set()
+                    break
+                if is_disconnected is not None and is_disconnected():
+                    self.cancel()
+                    break
+                deadline = time.monotonic() + 300.0
+                event_type, data = item
+                yield f"event: {event_type}\ndata: {data}\n\n"
+        finally:
+            if not completed:
+                self.cancel()
+
+    async def astream(
+        self,
+        is_disconnected: Optional[Callable[[], Awaitable[bool]]] = None,
+    ) -> AsyncIterator[str]:
+        """Async generator for ASGI mounts (FastAPI/Starlette) with 15s heartbeats and disconnect detection."""
         loop = asyncio.get_running_loop()
-        deadline = time.monotonic() + 300.0
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise queue.Empty()
-            try:
-                item = await loop.run_in_executor(None, self._queue.get, True, min(0.5, remaining))
-            except queue.Empty:
-                continue
-            if item is self._SENTINEL:
-                break
-            event_type, data = item
-            yield f"event: {event_type}\ndata: {data}\n\n"
+        heartbeat = self._effective_heartbeat()
+        now = time.monotonic()
+        deadline = now + 300.0
+        next_heartbeat = now + heartbeat if heartbeat > 0 else float("inf")
+        completed = False
+        try:
+            while True:
+                if self.cancel_event.is_set():
+                    break
+                if is_disconnected is not None and await is_disconnected():
+                    self.cancel()
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    raise queue.Empty()
+                if now >= next_heartbeat:
+                    next_heartbeat = now + heartbeat
+                    yield ": ping\n\n"
+                    continue
+                wait = min(deadline - now, next_heartbeat - now, 0.25)
+                if is_disconnected is not None:
+                    wait = min(wait, _DISCONNECT_POLL_INTERVAL_SECONDS)
+                try:
+                    item = await loop.run_in_executor(None, self._queue.get, True, max(0.001, wait))
+                except queue.Empty:
+                    continue
+                if item is self._SENTINEL:
+                    completed = not self.cancel_event.is_set()
+                    break
+                if is_disconnected is not None and await is_disconnected():
+                    self.cancel()
+                    break
+                deadline = time.monotonic() + 300.0
+                event_type, data = item
+                yield f"event: {event_type}\ndata: {data}\n\n"
+        finally:
+            if not completed:
+                self.cancel()
 
 
 # ==================== FastAPI ====================
@@ -426,8 +610,9 @@ def create_fastapi_router(config: Optional[AgentConfig] = None):
         session_id = body.get("sessionId") or f"session-{time.time_ns()}"
 
         cb = StreamingSseCallback()
+        disconnect = _asgi_disconnect_checker(request)
         start_engine_thread(engine, message, session_id, cb)
-        return StreamingResponse(cb.astream(), media_type="text/event-stream", headers=cors)
+        return StreamingResponse(cb.astream(is_disconnected=disconnect), media_type="text/event-stream", headers=cors)
 
     @router.post("/api/clear")
     async def clear_conversation(request: Request):
@@ -535,8 +720,9 @@ def create_starlette_app(config: Optional[AgentConfig] = None):
         session_id = body.get("sessionId") or f"session-{time.time_ns()}"
 
         cb = StreamingSseCallback()
+        disconnect = _asgi_disconnect_checker(request)
         start_engine_thread(engine, message, session_id, cb)
-        return StreamingResponse(cb.astream(), media_type="text/event-stream", headers=cors)
+        return StreamingResponse(cb.astream(is_disconnected=disconnect), media_type="text/event-stream", headers=cors)
 
     async def clear(request):
         try:
@@ -635,9 +821,10 @@ def create_flask_blueprint(config: Optional[AgentConfig] = None):
         session_id = body.get("sessionId") or f"session-{time.time_ns()}"
 
         cb = StreamingSseCallback()
+        disconnect = _wsgi_disconnect_checker(request.environ)
         start_engine_thread(engine, message, session_id, cb)
 
-        return Response(cb.stream(), mimetype="text/event-stream",
+        return Response(cb.stream(is_disconnected=disconnect), mimetype="text/event-stream",
                         headers={"Cache-Control": "no-cache", "Connection": "keep-alive"})
 
     @bp.route("/api/clear", methods=["POST", "OPTIONS"])
@@ -737,9 +924,10 @@ def create_django_urls(config: Optional[AgentConfig] = None):
         session_id = body.get("sessionId") or f"session-{time.time_ns()}"
 
         cb = StreamingSseCallback()
+        disconnect = _wsgi_disconnect_checker(request.META)
         start_engine_thread(engine, message, session_id, cb)
 
-        return _cors(StreamingHttpResponse(cb.stream(), content_type="text/event-stream"))
+        return _cors(StreamingHttpResponse(cb.stream(is_disconnected=disconnect), content_type="text/event-stream"))
 
     @csrf_exempt
     def clear(request):

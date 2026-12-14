@@ -29,6 +29,45 @@ logger = logging.getLogger("debug_agent")
 # Maximum contiguous read-only tool calls executed concurrently in one turn.
 MAX_CONCURRENT_READONLY_TOOLS = 4
 
+# Tool result appended for tool calls the model issued but the engine did not
+# execute because the client disconnected / stopped generation (C1.7).
+CANCELLED_TOOL_RESULT = json.dumps({"error": "cancelled by user"})
+
+# Per-request cancellation flag plumbed via contextvars (same pattern as M5's
+# _current_tool_ctx in tool_timeout.py): middleware binds one threading.Event
+# per HTTP request; library callers that pass no flag see None (unchanged API).
+_current_cancel_event: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "debug_agent_cancel_event",
+    default=None,
+)
+
+
+def set_request_cancel_event(
+    cancel_event: threading.Event | None,
+) -> contextvars.Token[threading.Event | None]:
+    """Bind a per-request cancellation flag for the current execution context."""
+    return _current_cancel_event.set(cancel_event)
+
+
+def reset_request_cancel_event(
+    token: contextvars.Token[threading.Event | None],
+) -> None:
+    """Restore the previous per-request cancellation flag binding."""
+    _current_cancel_event.reset(token)
+
+
+def _active_cancel_event(cb: ChatCallback | None = None) -> threading.Event | None:
+    """Return the active request cancellation flag, or None for unflagged callers."""
+    ev = _current_cancel_event.get()
+    if ev is not None:
+        return ev
+    candidate = getattr(cb, "cancel_event", None)
+    return candidate if isinstance(candidate, threading.Event) else None
+
+
+def _is_cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
 # The unauthenticated warning is emitted once per process, however many engines
 # are constructed (mirrors warnOnce in go-debug-agent).
 _warn_lock = threading.Lock()
@@ -253,41 +292,75 @@ class DebugEngine:
         cb: ChatCallback | None = None,
     ) -> list[tuple[dict, str]]:
         """Execute a turn's tool calls (sync): contiguous read-only calls run
-        concurrently (up to 4) with results in call order; mutating calls run serially."""
+        concurrently (up to 4) with results in call order; mutating calls run serially.
+
+        Checks the active request cancel flag after each tool call ends (C1.6):
+        running calls finish normally, while calls not yet started receive
+        ``CANCELLED_TOOL_RESULT`` so tool calls and results stay paired (C1.7).
+        """
+        cancel_event = _active_cancel_event(cb)
         parsed = self._parse_tool_calls(tool_calls)
         batches = self._partition_tool_calls(parsed)
         ordered_results: list[tuple[dict, str]] = []
 
         for is_mutating, batch in batches:
-            if cb is not None:
-                for tc, tool_name, _args, _mut in batch:
-                    cb.on_tool_start(tool_name, tc["function"]["arguments"])
+            if _is_cancelled(cancel_event):
+                for tc, _tool_name, _args, _mut in batch:
+                    ordered_results.append((tc, CANCELLED_TOOL_RESULT))
+                continue
 
             if is_mutating or len(batch) == 1:
-                batch_outputs = [
-                    self._run_single_tool(tool_name, args)
-                    for _tc, tool_name, args, _mut in batch
-                ]
+                for tc, tool_name, args, _mut in batch:
+                    if _is_cancelled(cancel_event):
+                        ordered_results.append((tc, CANCELLED_TOOL_RESULT))
+                        continue
+                    if cb is not None:
+                        cb.on_tool_start(tool_name, tc["function"]["arguments"])
+                    result_str = self._run_single_tool(tool_name, args)
+                    if cb is not None and not _is_cancelled(cancel_event):
+                        cb.on_tool_result(tool_name, result_str)
+                    ordered_results.append((tc, result_str))
             else:
                 workers = min(MAX_CONCURRENT_READONLY_TOOLS, len(batch))
-                batch_outputs = [""] * len(batch)
+                batch_outputs = [CANCELLED_TOOL_RESULT] * len(batch)
+                next_idx = 0
+                in_flight: dict[concurrent.futures.Future[str], int] = {}
+
+                def _submit_next(pool: concurrent.futures.ThreadPoolExecutor) -> None:
+                    nonlocal next_idx
+                    while len(in_flight) < workers and next_idx < len(batch):
+                        if _is_cancelled(cancel_event):
+                            return
+                        idx = next_idx
+                        next_idx += 1
+                        tc, tool_name, args, _mut = batch[idx]
+                        if cb is not None:
+                            cb.on_tool_start(tool_name, tc["function"]["arguments"])
+                        ctx_copy = contextvars.copy_context()
+                        fut = pool.submit(ctx_copy.run, self._run_single_tool, tool_name, args)
+                        in_flight[fut] = idx
+
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=workers,
                     thread_name_prefix="debug-agent-batch",
                 ) as pool:
-                    futures = []
-                    for idx, (_tc, tool_name, args, _mut) in enumerate(batch):
-                        ctx_copy = contextvars.copy_context()
-                        futures.append(
-                            (idx, pool.submit(ctx_copy.run, self._run_single_tool, tool_name, args))
+                    _submit_next(pool)
+                    while in_flight:
+                        done_futs, _ = concurrent.futures.wait(
+                            in_flight.keys(),
+                            return_when=concurrent.futures.FIRST_COMPLETED,
                         )
-                    for idx, fut in futures:
-                        batch_outputs[idx] = fut.result()
+                        for fut in done_futs:
+                            idx = in_flight.pop(fut)
+                            result_str = fut.result()
+                            batch_outputs[idx] = result_str
+                            if cb is not None and not _is_cancelled(cancel_event):
+                                _, tool_name, _, _ = batch[idx]
+                                cb.on_tool_result(tool_name, result_str)
+                        _submit_next(pool)
 
-            for (tc, tool_name, _args, _mut), result_str in zip(batch, batch_outputs):
-                if cb is not None:
-                    cb.on_tool_result(tool_name, result_str)
-                ordered_results.append((tc, result_str))
+                for (tc, _tool_name, _args, _mut), result_str in zip(batch, batch_outputs):
+                    ordered_results.append((tc, result_str))
 
         return ordered_results
 
@@ -297,49 +370,84 @@ class DebugEngine:
         cb: ChatCallback | None = None,
     ) -> list[tuple[dict, str]]:
         """Execute a turn's tool calls (async/ASGI): contiguous read-only calls run
-        concurrently (up to 4) without blocking the event loop; mutating calls run serially."""
+        concurrently (up to 4) without blocking the event loop; mutating calls run serially.
+
+        Respects the same C1.6/C1.7 cancellation checkpoints as :meth:`execute_tool_calls`.
+        """
+        cancel_event = _active_cancel_event(cb)
         parsed = self._parse_tool_calls(tool_calls)
         batches = self._partition_tool_calls(parsed)
         ordered_results: list[tuple[dict, str]] = []
 
         for is_mutating, batch in batches:
-            if cb is not None:
-                for tc, tool_name, _args, _mut in batch:
-                    cb.on_tool_start(tool_name, tc["function"]["arguments"])
+            if _is_cancelled(cancel_event):
+                for tc, _tool_name, _args, _mut in batch:
+                    ordered_results.append((tc, CANCELLED_TOOL_RESULT))
+                continue
 
             if is_mutating or len(batch) == 1:
-                batch_outputs = [
-                    await self._run_single_tool_async(tool_name, args)
-                    for _tc, tool_name, args, _mut in batch
-                ]
+                for tc, tool_name, args, _mut in batch:
+                    if _is_cancelled(cancel_event):
+                        ordered_results.append((tc, CANCELLED_TOOL_RESULT))
+                        continue
+                    if cb is not None:
+                        cb.on_tool_start(tool_name, tc["function"]["arguments"])
+                    result_str = await self._run_single_tool_async(tool_name, args)
+                    if cb is not None and not _is_cancelled(cancel_event):
+                        cb.on_tool_result(tool_name, result_str)
+                    ordered_results.append((tc, result_str))
             else:
-                sem = asyncio.Semaphore(MAX_CONCURRENT_READONLY_TOOLS)
+                workers = min(MAX_CONCURRENT_READONLY_TOOLS, len(batch))
+                batch_outputs = [CANCELLED_TOOL_RESULT] * len(batch)
+                next_idx = 0
+                in_flight: dict[asyncio.Task[str], int] = {}
 
-                async def _bounded(tname: str, targs: dict[str, Any]) -> str:
-                    async with sem:
-                        return await self._run_single_tool_async(tname, targs)
+                def _submit_next_async() -> None:
+                    nonlocal next_idx
+                    while len(in_flight) < workers and next_idx < len(batch):
+                        if _is_cancelled(cancel_event):
+                            return
+                        idx = next_idx
+                        next_idx += 1
+                        tc, tool_name, args, _mut = batch[idx]
+                        if cb is not None:
+                            cb.on_tool_start(tool_name, tc["function"]["arguments"])
+                        task = asyncio.create_task(self._run_single_tool_async(tool_name, args))
+                        in_flight[task] = idx
 
-                batch_outputs = list(
-                    await asyncio.gather(
-                        *(_bounded(tool_name, args) for _tc, tool_name, args, _mut in batch)
+                _submit_next_async()
+                while in_flight:
+                    done_tasks, _ = await asyncio.wait(
+                        in_flight.keys(),
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
-                )
+                    for task in done_tasks:
+                        idx = in_flight.pop(task)
+                        result_str = task.result()
+                        batch_outputs[idx] = result_str
+                        if cb is not None and not _is_cancelled(cancel_event):
+                            _, tool_name, _, _ = batch[idx]
+                            cb.on_tool_result(tool_name, result_str)
+                    _submit_next_async()
 
-            for (tc, tool_name, _args, _mut), result_str in zip(batch, batch_outputs):
-                if cb is not None:
-                    cb.on_tool_result(tool_name, result_str)
-                ordered_results.append((tc, result_str))
+                for (tc, _tool_name, _args, _mut), result_str in zip(batch, batch_outputs):
+                    ordered_results.append((tc, result_str))
 
         return ordered_results
 
     # ==================== Core Tool-Calling Loop ====================
 
     def _run_tool_loop(self, session: ChatSession, cb: ChatCallback):
+        cancel_event = _active_cancel_event(cb)
         max_rounds = self.config.llm.max_tool_rounds
         system_prompt = self.system_prompt
         tool_schemas = self.tools.all_schemas()
 
         for round_num in range(max_rounds):
+            # Checkpoint before each model call (C1.6).
+            if _is_cancelled(cancel_event):
+                return
+
             # Context compression check
             if round_num > 0 and self.context_compressor.needs_compression(session.get_current_context_tokens()):
                 result = self.context_compressor.compress(session)
@@ -349,6 +457,8 @@ class DebugEngine:
                         f" -> ~{result.compressed_tokens} tokens ({result.strategy})]\n\n"
                     )
                     cb.on_context_compressed(result.original_tokens, result.compressed_tokens, result.removed_rounds)
+                if _is_cancelled(cancel_event):
+                    return
 
             messages = [{"role": "system", "content": system_prompt}] + session.messages
 
@@ -364,6 +474,9 @@ class DebugEngine:
             if not handler.tool_calls:
                 # If empty content after tool calls, prompt LLM to summarize
                 if not handler.content.strip() and round_num > 0:
+                    # Checkpoint before summary call (C1.6 / C1.7).
+                    if _is_cancelled(cancel_event):
+                        return
                     session.add_message({
                         "role": "user",
                         "content": (
@@ -375,10 +488,13 @@ class DebugEngine:
                     messages = [{"role": "system", "content": system_prompt}] + session.messages
                     summarize_handler = _EngineStreamHandler(cb)
                     self.llm.chat_stream_raw(messages, [], "none", summarize_handler)
-                    session.add_message({"role": "assistant", "content": summarize_handler.content})
+                    if summarize_handler.content or not _is_cancelled(cancel_event):
+                        session.add_message({"role": "assistant", "content": summarize_handler.content})
                 else:
-                    session.add_message({"role": "assistant", "content": handler.content})
-                cb.on_complete()
+                    if handler.content or not _is_cancelled(cancel_event):
+                        session.add_message({"role": "assistant", "content": handler.content})
+                if not _is_cancelled(cancel_event):
+                    cb.on_complete()
                 return
 
             # Execute tool calls
@@ -395,7 +511,13 @@ class DebugEngine:
                     "content": result_str,
                 })
 
-        # Max rounds - force final summary
+            # Checkpoint after tool calls end (C1.6 / C1.7): stop before next round or summary.
+            if _is_cancelled(cancel_event):
+                return
+
+        # Max rounds - force final summary (checkpoint before final summary, C1.6 / C1.7)
+        if _is_cancelled(cancel_event):
+            return
         final_messages = [{"role": "system", "content": system_prompt}] + session.messages
         final_messages.append({
             "role": "system",
@@ -409,4 +531,5 @@ class DebugEngine:
 
         handler = _EngineStreamHandler(cb)
         self.llm.chat_stream_raw(final_messages, [], "none", handler)
-        cb.on_complete()
+        if not _is_cancelled(cancel_event):
+            cb.on_complete()
