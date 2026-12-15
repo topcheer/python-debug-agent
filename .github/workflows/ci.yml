@@ -41,7 +41,12 @@ jobs:
           from debug_agent import inspectors  # triggers tool registration
           from debug_agent.tool_registry import registry
           schemas = registry.all_schemas()
-          assert len(schemas) >= 25, f'Expected 25+ tools, got {len(schemas)}'
+          # 0.16.0 registers 120 tools: 116 the model may call and 4 mutating ones that stay hidden
+          # unless DEBUG_AGENT_ALLOW_MUTATING_TOOLS is set (all_schemas() counts the first kind).
+          # The floor sits one under that count: an inspector that stops registering its tools (all
+          # but the three single-tool ones) fails this step. Raise it when tools are added on
+          # purpose; lower it only when tools are removed on purpose.
+          assert len(schemas) >= 115, f'Expected 115+ tools, got {len(schemas)}'
           print(f'OK: {len(schemas)} tools registered')
           "
 

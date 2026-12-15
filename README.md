@@ -154,7 +154,7 @@ parameter). Without it the agent runs with no auth - only do that on a developer
 - Works with Flask, FastAPI, Starlette and Django
 - Zero external dependencies (no Datadog, no Grafana, no APM)
 
-## Inspectors & Tools (119)
+## Inspectors & Tools (120)
 
 ### Memory Inspector
 | Tool | Description |
