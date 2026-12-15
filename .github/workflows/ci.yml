@@ -11,10 +11,18 @@ on:
 
 jobs:
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         python-version: ['3.9', '3.10', '3.11', '3.12', '3.13']
+        os: [ubuntu-latest]
+        exclude:
+          - python-version: '3.9'
+        include:
+          # actions/setup-python has no Python 3.9 build for the newest runner image
+          # (ubuntu-latest, 26.04); 24.04 is the newest image that has one.
+          - python-version: '3.9'
+            os: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
