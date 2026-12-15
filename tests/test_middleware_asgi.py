@@ -158,7 +158,8 @@ def test_chat_streams_and_clears_session(client, chat_calls):
 def test_health_and_tools(client):
     c = client(make_config())
     assert c.get("/agent/api/health").json()["status"] == "ok"
-    assert len(c.get("/agent/api/tools").json()["tools"]) >= 25
+    # the same list as all_schemas(): 116 tools, the CI floor
+    assert len(c.get("/agent/api/tools").json()["tools"]) >= 115
 
 
 def test_chat_wrong_method_never_reaches_engine(client, chat_calls):

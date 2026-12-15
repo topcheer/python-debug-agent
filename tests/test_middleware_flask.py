@@ -273,4 +273,5 @@ def test_chat_generates_session_id_when_missing(chat_calls):
 def test_health_and_tools():
     c = client(make_config())
     assert c.get("/agent/api/health").get_json()["status"] == "ok"
-    assert len(c.get("/agent/api/tools").get_json()["tools"]) >= 25
+    # the same list as all_schemas(): 116 tools, the CI floor
+    assert len(c.get("/agent/api/tools").get_json()["tools"]) >= 115

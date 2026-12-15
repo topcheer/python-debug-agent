@@ -39,8 +39,9 @@ def test_healthy_tool_still_returns_its_result():
 
 
 def test_registry_count():
-    """Mirrors the registry assertion the other agents run in CI."""
-    assert len(registry.all_schemas()) >= 25
+    """Mirrors the registry assertion CI runs (ci.yml, "Verify tool registry")."""
+    # 0.16.0 offers 116 tools; the floor is one under that, as in CI.
+    assert len(registry.all_schemas()) >= 115
     # names() lists everything registered; all_schemas() hides the mutating tools
     # while they are off (the default).
     assert len(registry.names()) == len(registry.all_schemas()) + len(registry.mutating_names())

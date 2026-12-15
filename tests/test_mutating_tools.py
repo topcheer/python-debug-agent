@@ -63,9 +63,9 @@ def test_mutating_tools_hidden_and_refused_by_default():
         assert "disabled" in result["error"]
         assert result["error"] == f"{name} is {ERR_MUTATING_DISABLED}"
         assert "DEBUG_AGENT_ALLOW_MUTATING_TOOLS=true" in result["error"]
-    # Read-only tools remain available - and the CI count still holds.
+    # Read-only tools remain available - and the CI floor still holds (116 tools offered, floor 115).
     assert {"get_gc_stats", "test_endpoint", "batch_test_endpoints"} <= names
-    assert len(registry.all_schemas()) >= 25
+    assert len(registry.all_schemas()) >= 115
     assert len(names) + len(registry.mutating_names()) == len(registry.names())
     assert MUTATING_TOOLS[0] in _tool_names(registry.all_schemas(include_disabled=True))
 
@@ -149,7 +149,7 @@ def test_api_tools_omits_mutating_tools():
     app.register_blueprint(mw.create_flask_blueprint(make_config()))
     body = app.test_client().get("/agent/api/tools").get_json()
     names = {s["function"]["name"] for s in body["tools"]}
-    assert len(names) >= 25
+    assert len(names) >= 115  # the same list all_schemas() gives: 116 tools, the CI floor
     assert not names & set(MUTATING_TOOLS)
 
 
