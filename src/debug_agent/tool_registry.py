@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ast
 import inspect as pyinspect
 import json
+import sys
 import threading
+import types
 import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, get_type_hints
@@ -49,7 +52,7 @@ class ToolDefinition:
 
     def _build_schema(self) -> dict:
         """Build OpenAI function-calling schema once from function type hints and signature."""
-        hints = get_type_hints(self.func)
+        hints = type_hints(self.func)
         sig = pyinspect.signature(self.func)
         properties = {}
         required = []
@@ -171,6 +174,94 @@ def positive_int(value: Any, default: int) -> int:
     if number <= 0 or number != number:
         return default
     return int(number)
+
+
+# The name under which the rewriter below refers to typing.Union (a name no module of ours uses).
+_UNION_NAME = "__debug_agent_union__"
+# The code object of an empty function: a probe built on it carries rewritten annotations.
+_PROBE_CODE = (lambda: None).__code__
+
+
+class _UnionRewriter(ast.NodeTransformer):
+    """Rewrites every ``A | B`` of an annotation into ``__debug_agent_union__[A, B]``.
+
+    ``A | B | None`` parses as ``(A | B) | None``, and the inner pair is rewritten first, so the
+    two are merged into one tuple. A quoted annotation inside the annotation (``Optional["Foo |
+    None"]``) is rewritten the same way; a quoted string that does not parse is left alone. The
+    strings of ``Literal[...]`` are values, not annotations: they are never touched.
+    """
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        if isinstance(node.value, ast.Name) and node.value.id == "Literal":
+            return node
+        if isinstance(node.value, ast.Attribute) and node.value.attr == "Literal":
+            return node
+        return self.generic_visit(node)
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if not isinstance(node.op, ast.BitOr):
+            return node
+        elts: list[ast.AST] = []
+        for side in (node.left, node.right):
+            if (
+                isinstance(side, ast.Subscript)
+                and isinstance(side.value, ast.Name)
+                and side.value.id == _UNION_NAME
+                and isinstance(side.slice, ast.Tuple)
+            ):
+                elts.extend(side.slice.elts)
+            else:
+                elts.append(side)
+        merged = ast.Subscript(
+            value=ast.Name(id=_UNION_NAME, ctx=ast.Load()),
+            slice=ast.Tuple(elts=elts, ctx=ast.Load()),
+            ctx=ast.Load(),
+        )
+        return ast.copy_location(merged, node)
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:
+        if isinstance(node.value, str) and "|" in node.value:
+            try:
+                inner = self.visit(ast.parse(node.value, mode="eval").body)
+            except SyntaxError:
+                return node
+            return ast.copy_location(ast.Constant(value=ast.unparse(inner)), node)
+        return node
+
+
+def rewrite_unions(annotation: str) -> str:
+    """*annotation* with every ``X | Y`` spelled ``__debug_agent_union__[X, Y]``.
+
+    Pure text in, text out; what ``type_hints`` runs before evaluating an annotation on Python
+    3.9, where ``str | None`` is not a valid expression.
+    """
+    return ast.unparse(_UnionRewriter().visit(ast.parse(annotation, mode="eval").body))
+
+
+def type_hints(func: Callable) -> dict[str, Any]:
+    """``typing.get_type_hints(func)``, which on Python 3.9 also reads the ``X | None`` annotations.
+
+    The package uses ``from __future__ import annotations``, so an annotation is a string until
+    something evaluates it, and the ``str | None`` spelling is fine in the source on 3.9. From
+    3.10 the evaluation understands it. On 3.9 the ``|`` of each annotation string is rewritten
+    to ``typing.Union`` first; the names are then resolved where the function itself resolves
+    them, exactly as ``get_type_hints`` does.
+    """
+    if sys.version_info >= (3, 10):
+        return get_type_hints(func)
+    raw = getattr(func, "__annotations__", None)
+    if not raw or not any(isinstance(annotation, str) and "|" in annotation for annotation in raw.values()):
+        return get_type_hints(func)
+    rewritten = {
+        name: rewrite_unions(annotation) if isinstance(annotation, str) and "|" in annotation else annotation
+        for name, annotation in raw.items()
+    }
+    namespace = dict(getattr(func, "__globals__", {}))
+    namespace[_UNION_NAME] = typing.Union
+    probe = types.FunctionType(_PROBE_CODE, namespace, name="<debug_agent annotations>")
+    probe.__annotations__ = rewritten
+    return get_type_hints(probe)
 
 
 def _python_type_to_json(ptype) -> str:

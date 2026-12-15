@@ -12,7 +12,7 @@ import sys
 import warnings
 from typing import Any
 
-from debug_agent.tool_registry import debug_tool, ToolParam
+from debug_agent.tool_registry import debug_tool, ToolParam, type_hints
 
 
 # ─── Registration ────────────────────────────────────────────────────────────
@@ -179,11 +179,10 @@ def _inspect_app(name: str, app: Any) -> dict[str, Any]:
             endpoint = getattr(route, "endpoint", None)
             if endpoint is None:
                 continue
-            # Inspect body param type hints for BaseModel subclasses
+            # Inspect body param type hints for BaseModel subclasses. type_hints also reads the
+            # ``X | None`` spelling on Python 3.9, where get_type_hints does not.
             try:
-                import typing
-
-                hints = typing.get_type_hints(endpoint)
+                hints = type_hints(endpoint)
             except Exception:
                 hints = {}
 

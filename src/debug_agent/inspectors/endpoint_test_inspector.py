@@ -247,7 +247,12 @@ def _make_request(
             }
     except urllib.error.HTTPError as exc:
         elapsed_ms = round((time.time() - start) * 1000, 2)
-        raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        try:
+            raw = exc.read(MAX_RESPONSE_BYTES + 1)
+        except Exception:
+            # An HTTPError built without a body has none to read before Python 3.10
+            # (3.10 gives it an empty one); the status and headers are still worth returning.
+            raw = b""
         truncated = len(raw) > MAX_RESPONSE_BYTES
         if truncated:
             raw = raw[:MAX_RESPONSE_BYTES]
